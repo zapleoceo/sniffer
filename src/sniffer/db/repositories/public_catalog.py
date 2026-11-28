@@ -21,6 +21,8 @@ from sniffer.domain.public_catalog import Deal, Filters, Page, PublicListing
 
 TELEGRAM = r"^https://t[.]me/[A-Za-z][A-Za-z0-9_]{3,31}/[1-9][0-9]{0,18}$"
 CHOTOT = r"^https://(www[.])?chotot[.]com/[1-9][0-9]{0,18}[.]htm$"
+# Id spans a page is read in, newest first; `None` — no lower bound (`page`).
+PAGE_WINDOWS: tuple[int | None, ...] = (5_000, 50_000, None)
 # Only controlled taxonomy is returned; title, summary, seller, raw text, message media,
 # custom attributes and arbitrary strings must not enter the public projection.
 _DEALS = ("sell", "rent_out", "wanted")
@@ -253,12 +255,32 @@ class PublicCatalogRepository(Repository):
         self._models = models
 
     async def page(self, spec: Filters, *, before_id: int | None, limit: int) -> Page:
+        """Newest matching cards below the cursor, read in widening id windows.
+
+        Over the whole table the provenance join hashes every raw message: 28.11.2026 a
+        plain browse took 4 s against the MCP's 4 s ceiling and every call failed. The
+        same query bounded to the newest 5 000 ids takes 0.1 s. A window holding more
+        than `limit` matches already holds the newest of them, so the answer equals the
+        unbounded one; a short window widens until the last step reads everything.
+        """
         query = _match(_public_rows(self._cities), spec, self._models)
-        if before_id is not None:
-            query = query.where(Listing.id < before_id)
-        rows = (
-            await self._session.execute(query.order_by(Listing.id.desc()).limit(limit + 1))
-        ).all()
+        top = before_id
+        if top is None:
+            top = int(await self._session.scalar(select(func.max(Listing.id))) or 0) + 1
+        rows: list[Row[Any]] = []
+        for span in PAGE_WINDOWS:
+            bounded = query.where(Listing.id < top)
+            if span is not None:
+                bounded = bounded.where(Listing.id >= top - span)
+            rows = list(
+                (
+                    await self._session.execute(
+                        bounded.order_by(Listing.id.desc()).limit(limit + 1)
+                    )
+                ).all()
+            )
+            if len(rows) > limit:
+                break
         items = [_card(row, self._models) for row in rows[:limit]]
         return Page(items=items, next_before_id=items[-1].id if len(rows) > limit else None)
 

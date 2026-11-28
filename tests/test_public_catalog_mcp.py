@@ -18,6 +18,7 @@ from sniffer.dashboard.app import create_app
 from sniffer.db.models import Chat, Listing, Outbox, RawMessage, User
 from sniffer.db.repositories.delivery import DeliveryRepository
 from sniffer.db.repositories.public_catalog import PublicCatalogRepository
+from sniffer.domain.passport import Category
 from sniffer.domain.public_catalog import Filters
 from tests import billing_support as tg
 from tests.deploy_support import script
@@ -287,6 +288,46 @@ async def test_keyset_browse_has_no_hundred_item_ceiling(db_session: AsyncSessio
             break
         assert len(seen) <= len(cards)
     assert seen == sorted([card.id for card in cards], reverse=True)
+
+
+async def test_narrow_id_windows_return_the_same_pages(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Window widening is invisible: tiny windows give the unbounded answer page by page."""
+    from sniffer.db.repositories import public_catalog
+
+    cards = [
+        Listing(
+            source="chotot",
+            external_id=str(n),
+            deal_type="sell",
+            category="motorbike" if n % 3 else "car",
+            city="nha_trang",
+            title="item",
+            summary="item",
+            tg_link=f"https://chotot.com/{n}.htm",
+            posted_at=MOMENT,
+        )
+        for n in range(1, 40)
+    ]
+    db_session.add_all(cards)
+    await db_session.flush()
+    repo = PublicCatalogRepository(db_session, cities={"nha_trang"}, models=set())
+
+    async def walk(spec: Filters) -> list[int]:
+        cursor: int | None = None
+        seen: list[int] = []
+        while True:
+            found = await repo.page(spec, before_id=cursor, limit=4)
+            seen.extend(item.id for item in found.items)
+            if (cursor := found.next_before_id) is None:
+                return seen
+
+    wide = [await walk(Filters()), await walk(Filters(category=Category.CAR))]
+    monkeypatch.setattr(public_catalog, "PAGE_WINDOWS", (2, 5, None))
+    assert [await walk(Filters()), await walk(Filters(category=Category.CAR))] == wide
+    cars = sorted((c.id for c in cards if c.category == "car"), reverse=True)
+    assert wide[1] == cars
 
 
 @needs_bash
