@@ -515,6 +515,18 @@ class DeliveryRepository(Repository):
             or 0
         )
 
+    async def shown_texts(self, subscription_id: int, *, since: datetime) -> list[str]:
+        """Тексты карточек, поставленных подписке с этого момента, — для отсева перепостов."""
+        rows = await self._session.execute(
+            select(models.Listing.title, models.Listing.summary)
+            .join(models.Notification, models.Notification.listing_id == models.Listing.id)
+            .where(
+                models.Notification.subscription_id == subscription_id,
+                models.Notification.created_at >= since,
+            )
+        )
+        return [f"{title}\n{summary}" for title, summary in rows]
+
     async def owns_chain(self, *, user_id: int, passport_root: int) -> bool:
         """Принадлежит ли эта цепочка паспортов этому клиенту.
 
