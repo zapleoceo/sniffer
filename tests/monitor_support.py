@@ -214,6 +214,7 @@ class FakeDelivery:
     used_since_args: list[datetime] = field(default_factory=list)
     notices: list[dict[str, Any]] = field(default_factory=list)
     bumped: list[int] = field(default_factory=list)
+    shown: list[str] = field(default_factory=list)
 
     async def enqueue_notice(self, **kwargs: Any) -> None:
         self.notices.append(kwargs)
@@ -225,6 +226,9 @@ class FakeDelivery:
     async def used_since(self, subscription_id: int, *, since: datetime) -> int:
         self.used_since_args.append(since)
         return self.used
+
+    async def shown_texts(self, subscription_id: int, *, since: datetime) -> list[str]:
+        return list(self.shown)
 
     async def enqueue(self, **kwargs: Any) -> bool:
         self.queued.append(kwargs)

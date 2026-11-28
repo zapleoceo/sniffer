@@ -208,7 +208,11 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     миллиона. Срок сразу за числом («7,500,000/month») делает его ценой и без метки.
     """
     digits = re.sub(r"\D", "", match.group("lo"))
-    if digits.startswith("0") or COUNT_AFTER_RE.match(ctx.post):
+    # Счёт («6 мес», «2 спальни», «2025 год») — небольшое число. Сумма в сотни тысяч
+    # и больше счётом не бывает: «-11.000.000 мес» в списке платежей — аренда за
+    # месяц, а не одиннадцать миллионов месяцев (28.11.2026 дом за 11 млн трижды
+    # ушёл подписке без цены, мимо потолка бюджета).
+    if digits.startswith("0") or (amount < 100_000 and COUNT_AFTER_RE.match(ctx.post)):
         return None
     periodic = _period("", ctx.post) is not None
     if ctx.source == "text" and not (ctx.alone or periodic):

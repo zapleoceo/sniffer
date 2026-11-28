@@ -12,7 +12,8 @@
 3. Суждение монитора: возраст при появлении и противоречие паспорту (`matching.worth_sending`);
    затем жёсткие условия подписки, если они заданы (`subscriptions.hard_filter`).
 4. Дедуп с журналом показов: уже показанное клиенту в этом периоде (диалог, другой слот)
-   не приходит второй раз и места в потолке не занимает.
+   не приходит второй раз и места в потолке не занимает. Перепост с мелкой правкой текста
+   (другая карточка, тот же дом) отсеивается по тексту за неделю (`domain.near_copy`).
 5. Потолок слота за вьетнамские сутки: под него берутся НОВЕЙШИЕ, остальное — счёт «ещё N».
 6. Очередь + журнал показов (`channel='monitor'`, в потолок периода не входит) + курсор.
 """
@@ -36,6 +37,7 @@ from sniffer.domain.monitoring import (
     local_day_start,
     pick,
 )
+from sniffer.domain.near_copy import drop_near_copies
 from sniffer.domain.quota import Channel, Claim
 from sniffer.domain.records import SubscriptionState
 from sniffer.matching import filter_for, score, worth_sending
@@ -57,6 +59,9 @@ VERDICT_WAIT = MONITOR_MAX_AGE
 # Сводка «ещё N» уходит не сразу, а через это время: за полчаса набирается то, что стоит
 # назвать числом, и одно сообщение заменяет россыпь.
 OVERFLOW_DELAY = timedelta(minutes=30)
+# Сколько помним отправленные тексты для отсева перепостов с правкой (`domain.near_copy`):
+# автор разносит объявление по чатам в течение дней, а не минут.
+NEAR_COPY_WINDOW = timedelta(days=7)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +112,12 @@ async def serve_slot(
         subscription.user_id, [item.id for item in candidates if item.id], moment
     )
     fresh = [item for item in candidates if item.id not in shown]
+    if fresh:
+        fresh = drop_near_copies(
+            fresh,
+            [f"{item.title}\n{item.summary}" for item in fresh],
+            await stores.delivery.shown_texts(subscription.id, since=moment - NEAR_COPY_WINDOW),
+        )
     used = await stores.delivery.used_since(subscription.id, since=local_day_start(moment))
     chosen = pick(fresh, room=subscription.max_per_day - used)
     queued = []
