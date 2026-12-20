@@ -100,6 +100,8 @@ class CatalogToolJob:
                 self._job_id = None
                 if status != "done":
                     raise CatalogJobError("catalog job stopped")
+                if body.get("finish_reason") == "tool_calls" and body.get("text") is None:
+                    return {**body, "text": ""}
                 return body
             if status != "pending":
                 raise CatalogJobError("unknown catalog job status")

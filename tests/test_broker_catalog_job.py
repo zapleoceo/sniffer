@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import httpx
 import pytest
 
 from sniffer.broker.client import BrokerClient, BrokerError, BrokerResult
-from tests.test_broker_tools import CALLS, TOOLS
+from tests.test_broker_tools import CALLS
 
-CATALOG_TOOLS = [
-    *TOOLS,
-    {"type": "function", "function": {**TOOLS[0]["function"], "name": "catalog_coverage"}},
+CATALOG_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {"name": name, "parameters": {"type": "object"}, "strict": True},
+    }
+    for name in ("catalog_search", "catalog_coverage")
 ]
-MESSAGES = [{"role": "user", "content": "Read the catalog"}]
-HISTORY = [
+MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Read the catalog"}]
+HISTORY: list[dict[str, Any]] = [
     *MESSAGES,
     {"role": "assistant", "content": None, "tool_calls": CALLS},
     {"role": "tool", "tool_call_id": "call-1", "content": '{"items":[]}'},
@@ -53,7 +57,7 @@ async def test_round_trip_accounts_only_finished_jobs(subscription: bool) -> Non
                     "status": "pending" if subscription else "done",
                     "tool_calls": CALLS,
                     "finish_reason": "tool_calls",
-                    "text": None if subscription else "",
+                    "text": None,
                 },
             )
         return httpx.Response(200, json={"status": "done", "text": "No matches"})
