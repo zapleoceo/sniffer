@@ -65,9 +65,9 @@ def make_server() -> FastMCP:
     )
     read_slots = asyncio.Semaphore(2)
 
-    async def read[T](operation: Callable[[], Awaitable[T]]) -> T:
+    async def read[T](operation: Callable[[], Awaitable[T]], *, budget_s: float = 5) -> T:
         try:
-            async with asyncio.timeout(5), read_slots:
+            async with asyncio.timeout(budget_s), read_slots:
                 return await operation()
         except Exception as exc:
             log.warning(
@@ -83,7 +83,7 @@ def make_server() -> FastMCP:
     @owner.tool(annotations=READ_ONLY)
     async def inventory() -> dict[str, Any]:
         """Collection inventory and delivery, chat registry, joins and retry eligibility."""
-        snapshot = await read(data.inventory)
+        snapshot = await read(data.inventory, budget_s=10)
         result = dict(_wire(snapshot))
         # Keep the old screen's preview for raw Telegram posts.
         result["raw"] = [

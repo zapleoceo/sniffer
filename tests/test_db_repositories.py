@@ -20,6 +20,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from sniffer.bot.store import Client, PassportStore
+from sniffer.dashboard import data
 from sniffer.db import models
 from sniffer.db.repositories import (
     CandidateRepository,
@@ -562,6 +563,22 @@ async def test_harvest_counts_are_one_query_per_page_not_per_chat(
     counts = await RawMessageRepository(db_session).counts_by_chat()
 
     assert counts == {-100901: 2, -100902: 1}
+
+
+async def test_inventory_reports_raw_counts_for_displayed_chats_and_global_total(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await ChatRepository(db_session).add(Chat(tg_id=-100901, title="listed", city="nha_trang"))
+    await RawMessageRepository(db_session).add_many(
+        [_raw(1, -100901), _raw(2, -100901), _raw(3, -100902)]
+    )
+    await db_session.commit()
+    monkeypatch.setattr(data, "session_scope", lambda: _borrowed(db_session))
+
+    view = await data.inventory()
+
+    assert [(row.chat.tg_id, row.harvested) for row in view.chats] == [(-100901, 2)]
+    assert view.stats["raw_messages"] == 3
 
 
 async def test_recent_raw_comes_by_publication_not_by_insert(db_session: AsyncSession) -> None:

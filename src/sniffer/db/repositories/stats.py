@@ -20,11 +20,12 @@ FRESH_DAYS = 14
 
 
 class StatsRepository(Repository):
-    async def summary(self) -> dict[str, int]:
+    async def summary(self, *, raw_total: int | None = None) -> dict[str, int]:
         """Числа, которые дашборд показывает в шапке.
 
         Все — одним запросом на таблицу. Раздельные `count(*)` по одной и той
         же таблице означают лишний полный обход на каждый показатель.
+        Если посчитали сырьё по чатам, передаём сумму и пропускаем повторный обход.
         """
         chats = (
             await self._session.execute(
@@ -35,7 +36,10 @@ class StatsRepository(Repository):
             )
         ).one()
 
-        raw_total = await self._session.scalar(select(func.count()).select_from(models.RawMessage))
+        if raw_total is None:
+            raw_total = await self._session.scalar(
+                select(func.count()).select_from(models.RawMessage)
+            )
 
         fresh_since = datetime.now(UTC) - timedelta(days=FRESH_DAYS)
         listings = (
