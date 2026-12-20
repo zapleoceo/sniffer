@@ -189,7 +189,7 @@ async def inventory(*, now: datetime | None = None) -> Inventory:
         )
         retries = RejectRetryRepository(session)
         return Inventory(
-            stats=await StatsRepository(session).summary(),
+            stats=await StatsRepository(session).summary(raw_total=sum(harvested.values())),
             chats=[ChatRow(chat=chat, harvested=harvested.get(chat.tg_id, 0)) for chat in chats],
             candidates=await CandidateRepository(session).snapshot(
                 limit=INVENTORY_QUEUE, policy=get_settings().join_priority
