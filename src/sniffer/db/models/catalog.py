@@ -5,6 +5,14 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from sniffer.db.models.base import Base
 
+catalog_agent_settings = Table(
+    "catalog_agent_settings",
+    Base.metadata,
+    Column("version", BigInteger, primary_key=True, autoincrement=False),
+    Column("settings", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
 observations = Table(
     "catalog_observations",
     Base.metadata,

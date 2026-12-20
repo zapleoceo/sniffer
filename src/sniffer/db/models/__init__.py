@@ -18,7 +18,7 @@ GIN-индексами и `vector(1024)` в декларативных моде�
 
 from sniffer.db.models.base import EMBEDDING_DIM, Base, BigIdMixin
 from sniffer.db.models.billing import BillingEvent, UserConsent
-from sniffer.db.models.catalog import coverage, observations, publications
+from sniffer.db.models.catalog import catalog_agent_settings, coverage, observations, publications
 from sniffer.db.models.catalog_watches import (
     catalog_watch_credentials,
     catalog_watch_delivered,
@@ -79,6 +79,7 @@ __all__ = [
     "TelegramSession",
     "User",
     "UserConsent",
+    "catalog_agent_settings",
     "catalog_watch_credentials",
     "catalog_watch_delivered",
     "catalog_watches",
