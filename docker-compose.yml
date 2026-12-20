@@ -105,6 +105,10 @@ services:
   bot:
     <<: *app
     container_name: sniffer-bot
+    env_file:
+      - .env
+      - path: /etc/sniffer/vera-connectors.env
+        required: false
     command: python -m sniffer.bot
     # Ответ — из собственного каталога `listings` (bot/catalog_search.py): базу
     # непрерывно наполняют MTProto-коллектор, воркер и обход Chotot, а клиент

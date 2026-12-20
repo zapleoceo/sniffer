@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     # Подписывает НАШУ cookie. Отдельный секрет от BOT_TOKEN намеренно: один
     # ключ на две цели означает, что утечка одной обесценивает обе.
     dashboard_session_secret: str = ""
+    vera_connector_key: SecretStr = SecretStr("")
     owner_mcp_token: SecretStr = SecretStr("")
     dashboard_vera_console_url: Annotated[str, BeforeValidator(_vera_console_url)] = ""
     # Шифрует строку сессии юзербота в БД. Третий секрет, не переиспользуем

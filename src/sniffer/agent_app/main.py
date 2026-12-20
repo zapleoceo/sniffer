@@ -11,6 +11,7 @@ import structlog
 from sniffer.agent_app.contracts import MainIdentity
 from sniffer.agent_app.main_gateway import CATALOG_READ_LIMIT, MainGateway
 from sniffer.agent_app.mcp_server import connect
+from sniffer.agent_app.vera_reads import with_owner_reads
 from sniffer.agents.broker_model import BrokerModel
 from sniffer.agents.mcp import McpReadTools
 from sniffer.agents.runtime import ReadAgent
@@ -68,13 +69,14 @@ async def search_request(
     agent_deadline_s = policy.deadline_s if broker is not None and policy is not None else 18
     agent_failed = False
     try:
-        async with asyncio.timeout(agent_deadline_s + 7), connect(gateway) as session:
+        scoped = await with_owner_reads(gateway) if broker is not None else gateway
+        async with asyncio.timeout(agent_deadline_s + 7), connect(scoped) as session:
             if broker is not None and policy is not None:
-                tools = frozenset(spec.name for spec in gateway.specs)
+                tools = frozenset(spec.name for spec in scoped.specs)
                 runtime = ReadAgent(
                     BrokerModel(broker),
                     McpReadTools(session, allowed_read_tools=tools),
-                    gateway.specs,
+                    scoped.specs,
                     allowed_read_tools=tools,
                     max_turns=policy.max_turns,
                     max_calls=policy.max_calls,
