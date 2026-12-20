@@ -215,6 +215,7 @@ def test_the_target_is_ten(count: int) -> None:
     ("mode", "enabled"),
     [
         ("listings", True),
+        ("listings_pilot", True),
         ("legacy", False),
         ("shadow", False),
         ("pilot", False),

@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from sniffer.agent_app.main import CatalogAnswer
-from sniffer.bot.catalog_finder import CatalogFinder
+from sniffer.bot.catalog_finder import CatalogAgentUnavailable, CatalogFinder
 from sniffer.bot.conversation import Conversation, Found
 from sniffer.bot.store import Dialogue
 from sniffer.config import Settings
@@ -116,6 +116,55 @@ async def test_agent_admission_or_callback_failure_falls_back_to_sql(
     assert await finder(dialogue) is original
     assert dialogue.passport is not None
     sql.assert_awaited_once_with(dialogue.passport.passport)
+    legacy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("pilots", "modeled", "error", "empty", "agent_called", "uses_trial"),
+    [
+        ((), False, False, False, False, False),
+        ((8,), False, False, False, False, False),
+        ((7,), True, False, False, False, False),
+        ((7,), False, False, False, True, True),
+        ((7,), False, True, False, True, False),
+        ((7,), False, False, True, True, False),
+    ],
+)
+async def test_listings_pilot_keeps_existing_sql_path_for_everyone_else(
+    pilots: tuple[int, ...],
+    modeled: bool,
+    error: bool,
+    empty: bool,
+    agent_called: bool,
+    uses_trial: bool,
+) -> None:
+    dialogue = scope()
+    assert dialogue.passport is not None
+    if modeled:
+        dialogue.passport.passport.attributes["model"] = "lead"
+    sql_result = Found([], status="listings")
+    items = [] if empty else [RawItem("archive", "1", "https://example.com/1")]
+    legacy = AsyncMock()
+    sql = AsyncMock(return_value=sql_result)
+    catalog = AsyncMock(
+        return_value=CatalogAnswer(items, capped=True, usd_vnd=25_000),
+        side_effect=CatalogAgentUnavailable if error else None,
+    )
+    settings = Settings(catalog_mode="listings_pilot", catalog_pilot_user_ids=pilots)
+    finder = CatalogFinder(legacy=legacy, catalog=catalog, listings=sql, settings=lambda: settings)
+
+    result = await finder(dialogue)
+
+    if agent_called:
+        catalog.assert_awaited_once_with(7, 12, 3, allow_collection=False)
+    else:
+        catalog.assert_not_awaited()
+    if uses_trial:
+        assert (result.items, result.capped, result.usd_vnd) == (items, True, 25_000)
+        sql.assert_not_awaited()
+    else:
+        assert result is sql_result
+        sql.assert_awaited_once_with(dialogue.passport.passport)
     legacy.assert_not_awaited()
 
 
