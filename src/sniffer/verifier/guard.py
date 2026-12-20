@@ -41,7 +41,7 @@ from typing import Any
 import structlog
 
 from sniffer.broker.client import BrokerClient, BrokerError
-from sniffer.broker.usage import default_usage_sink
+from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.domain.passport import Category, Currency, Intent, Passport
 from sniffer.search.housing_preferences import KEY as HOUSING_PREFERENCES_KEY
 
@@ -151,7 +151,7 @@ async def screen(
         return items
 
     own = broker is None
-    client = broker or BrokerClient(usage=default_usage_sink)
+    client = broker or BrokerClient(usage=default_usage_sink, prompt_source=current_prompt)
     try:
         payload = await asyncio.wait_for(
             client.structured(

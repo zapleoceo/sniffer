@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable
 import structlog
 
 from sniffer.broker.client import BrokerClient, BrokerError
-from sniffer.broker.usage import default_usage_sink
+from sniffer.broker.usage import current_prompt, default_usage_sink
 
 log = structlog.get_logger(__name__)
 
@@ -68,7 +68,7 @@ async def transcribe(
         return None
 
     own = broker is None
-    client = broker or BrokerClient(usage=default_usage_sink)
+    client = broker or BrokerClient(usage=default_usage_sink, prompt_source=current_prompt)
     try:
         text = await client.transcribe(audio)
     except (BrokerError, OSError, TimeoutError) as exc:

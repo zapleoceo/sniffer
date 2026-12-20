@@ -56,6 +56,8 @@ def test_owner_tools_require_separate_credential(owner_app: TestClient) -> None:
         "request_detail",
         "user_detail",
         "session_status",
+        "broker_agents",
+        "update_broker_agent",
         "agent_settings",
         "agent_settings_update",
         "reject_retry",
@@ -63,9 +65,13 @@ def test_owner_tools_require_separate_credential(owner_app: TestClient) -> None:
         "session_verify",
     }
     public_tools = rpc(owner_app, "tools/list", path="/mcp/catalog").json()["result"]["tools"]
-    assert {"session_verify", "agent_settings", "agent_settings_update"}.isdisjoint(
-        tool["name"] for tool in public_tools
-    )
+    assert {
+        "session_verify",
+        "agent_settings",
+        "agent_settings_update",
+        "broker_agents",
+        "update_broker_agent",
+    }.isdisjoint(tool["name"] for tool in public_tools)
 
 
 def test_reads_existing_overview(owner_app: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

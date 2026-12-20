@@ -160,9 +160,9 @@ class Screening:
 
     def _client(self) -> StructuredBroker | None:
         if self._broker is None and get_settings().broker_project_key:
-            from sniffer.broker.usage import default_usage_sink
+            from sniffer.broker.usage import current_prompt, default_usage_sink
 
-            self._broker = BrokerClient(usage=default_usage_sink)
+            self._broker = BrokerClient(usage=default_usage_sink, prompt_source=current_prompt)
         return self._broker
 
     @staticmethod

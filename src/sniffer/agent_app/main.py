@@ -15,7 +15,7 @@ from sniffer.agents.broker_model import BrokerModel
 from sniffer.agents.mcp import McpReadTools
 from sniffer.agents.runtime import ReadAgent
 from sniffer.broker.client import BrokerClient
-from sniffer.broker.usage import default_usage_sink
+from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.config import get_settings
 from sniffer.db.repositories.agent_requests import AgentRequestRepository
 from sniffer.db.repositories.catalog_settings import CatalogSettingsRepository
@@ -61,7 +61,9 @@ async def search_request(
     broker = (
         None
         if policy is None or not policy.enabled
-        else BrokerClient(usage=default_usage_sink, catalog_agent=True)
+        else BrokerClient(
+            usage=default_usage_sink, prompt_source=current_prompt, catalog_agent=True
+        )
     )
     agent_deadline_s = policy.deadline_s if broker is not None and policy is not None else 18
     agent_failed = False

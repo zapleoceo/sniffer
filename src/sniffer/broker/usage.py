@@ -23,8 +23,10 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from sniffer.broker.agent import AgentPrompt
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.broker_calls import BrokerCallRepository
+from sniffer.db.repositories.broker_prompts import PromptRepository
 from sniffer.domain.records import BrokerCall
 
 if TYPE_CHECKING:  # pragma: no cover — только для аннотаций
@@ -67,6 +69,12 @@ def to_broker_call(capability: str, result: BrokerResult) -> BrokerCall:
         cost_usd=Decimal(str(result.cost_usd)) if result.cost_usd is not None else Decimal(0),
         latency_ms=result.latency_ms,
     )
+
+
+async def current_prompt() -> AgentPrompt:
+    async with session_scope() as session:
+        row = await PromptRepository(session).current()
+    return AgentPrompt(*row) if row else AgentPrompt()
 
 
 async def default_usage_sink(capability: str, result: BrokerResult) -> None:

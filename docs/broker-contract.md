@@ -94,3 +94,17 @@ The default deployment is GPT-6.1 Sol (since 28.11.2026; Terra 6.1 before, Luna
 tried and dropped the same day for invalid structured output).
 Existing no-shell restrictions, timeouts, cancellation, billing and route
 attestation, and fallback handling remain in effect for every selected model.
+## Агент Sniffer
+
+Владелец редактирует общую роль `sniffer` через «Агенты» в Пульте. Владелец читает
+`broker_agents` и сохраняет `update_broker_agent(agent_id, prompt, expected_version)`.
+До первой правки действует встроенная версия 0. Лимит составляет 20 000 символов.
+После конфликта версий перечитайте актуальную редакцию. Таблица
+`broker_agent_prompts` хранит историю. При недоступности настроек новый запрос прерывается.
+
+Каждое новое задание получает актуальную роль. Основной маршрут и резервные попытки
+одного задания используют одну версию. Для /v1/jobs имя и версия идут в labels.agent
+и labels.prompt_version, а роль и контекст предваряют инструкции конкретного
+задания. Оба транспорта передают X-Agent-Id и X-Prompt-Version. Для /v1/transcribe
+контекст, задание и промпт идут отдельными полями multipart. Брокер проверяет их наличие.
+Провайдеру распознавания речи произвольные инструкции не передаются.

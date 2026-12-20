@@ -18,6 +18,7 @@ from pydantic import BaseModel, SkipValidation
 from sniffer.catalog_mcp.address import OWNER_PATH, PUBLIC_HOST
 from sniffer.config import get_settings
 from sniffer.dashboard import auth, catalog_settings, data, reauth
+from sniffer.dashboard import broker_agents as prompts
 from sniffer.dashboard.inventory import TEXT_PREVIEW
 
 log = structlog.get_logger(__name__)
@@ -57,7 +58,7 @@ def make_server() -> FastMCP:
         streamable_http_path=OWNER_PATH,
         stateless_http=True,
         json_response=True,
-        max_request_body_size=16384,
+        max_request_body_size=262144,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[PUBLIC_HOST, f"{PUBLIC_HOST}:443"],
             allowed_origins=[f"https://{PUBLIC_HOST}"],
@@ -207,5 +208,24 @@ def make_server() -> FastMCP:
         except Exception as exc:
             log.warning("owner_mcp.settings_failed", kind=type(exc).__name__)
             raise RuntimeError("Sniffer owner settings unavailable.") from None
+
+    @owner.tool(annotations=READ_ONLY)
+    async def broker_agents() -> dict[str, Any]:
+        """Read the named Sniffer role used across model requests."""
+        return await read(prompts.agents)
+
+    @owner.tool(annotations=REAUTH)
+    async def update_broker_agent(
+        agent_id: SkipValidation[str],
+        prompt: SkipValidation[str],
+        expected_version: SkipValidation[int],
+    ) -> dict[str, Any]:
+        """Append one owner prompt revision if the displayed version is current."""
+        try:
+            async with asyncio.timeout(5):
+                return await prompts.update(agent_id, prompt, expected_version)
+        except Exception as exc:
+            log.warning("owner_mcp.prompt_update_failed", kind=type(exc).__name__)
+            raise RuntimeError("Sniffer settings unavailable.") from None
 
     return owner

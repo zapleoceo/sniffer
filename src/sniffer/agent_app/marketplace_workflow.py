@@ -12,7 +12,7 @@ from sniffer.agent_app.collector_gateway import CollectorGateway
 from sniffer.agent_app.extraction import extract
 from sniffer.agent_app.mcp_server import connect
 from sniffer.broker.client import BrokerClient
-from sniffer.broker.usage import default_usage_sink
+from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.catalog_observations import CatalogObservationRepository
 from sniffer.db.repositories.collection_tasks import CollectionLease
@@ -23,7 +23,7 @@ log = structlog.get_logger(__name__)
 async def process(lease: CollectionLease) -> dict[str, int]:
     """Collect assigned marketplace sources and publish source-backed listings."""
     gateway = CollectorGateway(lease)
-    broker = BrokerClient(usage=default_usage_sink)
+    broker = BrokerClient(usage=default_usage_sink, prompt_source=current_prompt)
     try:
         async with connect(gateway) as session:
             # The lease contains the complete server-owned source list. Source reads
