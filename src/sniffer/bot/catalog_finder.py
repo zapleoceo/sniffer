@@ -34,13 +34,20 @@ class CatalogSearch(Protocol):
     ) -> Answer: ...
 
 
+class CatalogAgentUnavailable(RuntimeError):
+    """The catalog's model or tool continuation failed."""
+
+
 async def _catalog(
     user_id: int, request_id: int, version: int, *, allow_collection: bool
 ) -> Answer:
     # Legacy mode must not initialize the new runtime or require its server.
     from sniffer.agent_app.main import search_request
 
-    return await search_request(user_id, request_id, version, allow_collection=allow_collection)
+    answer = await search_request(user_id, request_id, version, allow_collection=allow_collection)
+    if answer.agent_failed:
+        raise CatalogAgentUnavailable
+    return answer
 
 
 class CatalogFinder:
@@ -72,7 +79,10 @@ class CatalogFinder:
             mode == "pilot" and dialogue.user_id in settings.catalog_pilot_user_ids
         )
         if enabled:
-            return await self._search(dialogue, allow_collection=True)
+            try:
+                return await self._search(dialogue, allow_collection=True)
+            except CatalogAgentUnavailable:
+                return await self._listings(current.passport)
         found = await self._legacy(current.passport)
         if mode == "shadow":
             # Sequential, bounded, no detached task: cancellation cannot leave

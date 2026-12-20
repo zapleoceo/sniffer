@@ -82,17 +82,17 @@ async def attempt(
     except asyncio.CancelledError as cancelled:
         if job_id is not None:
             try:
-                await _cancel(client, base_url, headers, job_id, cancel_timeout_s)
+                await cancel_job(client, base_url, headers, job_id, cancel_timeout_s)
             except PrimaryStopped as exc:
                 # Preserve caller cancellation, with the unresolved job noted.
                 raise cancelled from exc
         raise
     # A known job must become terminal before the old route may start. A mere
     # cancel_requested means the CLI can still be running and is insufficient.
-    return await _cancel(client, base_url, headers, job_id, cancel_timeout_s)
+    return await cancel_job(client, base_url, headers, job_id, cancel_timeout_s)
 
 
-async def _cancel(
+async def cancel_job(
     client: httpx.AsyncClient,
     base_url: str,
     headers: dict[str, str],

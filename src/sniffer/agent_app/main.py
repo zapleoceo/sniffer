@@ -30,6 +30,7 @@ class CatalogAnswer:
     items: list[RawItem]
     status: str | None = None
     deferred: bool = False
+    agent_failed: bool = False
 
 
 async def search_request(
@@ -47,8 +48,11 @@ async def search_request(
     # server-owned criteria. The agent loop remains for broad requests where a
     # coverage summary is useful.
     broker = (
-        None if request.passport.attributes.get("model") else BrokerClient(usage=default_usage_sink)
+        None
+        if request.passport.attributes.get("model")
+        else BrokerClient(usage=default_usage_sink, catalog_agent=True)
     )
+    agent_failed = False
     try:
         async with asyncio.timeout(25), connect(gateway) as session:
             if broker is not None:
@@ -68,6 +72,7 @@ async def search_request(
                 except Exception as exc:
                     # Broker failure never enables external sources or a different model.
                     log.warning("catalog.agent_fallback", kind=type(exc).__name__)
+                    agent_failed = True
             # The deterministic read also covers a model which chose no tool at all.
             result = await session.call_tool("catalog_search", {})
             if result.isError:
@@ -75,14 +80,14 @@ async def search_request(
             items = [_item(row["observation"]) for row in gateway.rows]
             rate = await usd_vnd_rate() if request.passport.budget.currency == "USD" else None
             items = rank_items(request.passport, items, usd_vnd=rate)
-            status = await gateway.queue_if_needed()
+            status = None if agent_failed else await gateway.queue_if_needed()
             if request.passport.budget.currency == "USD" and rate is None:
                 items = []
                 status = (
                     "Не удалось проверить курс для бюджета в долларах. "
                     "Попробуйте позже или укажите бюджет в донгах."
                 )
-            return CatalogAnswer(items, status, gateway.waiting)
+            return CatalogAnswer(items, status, gateway.waiting, agent_failed)
     finally:
         if broker is not None:
             await broker.aclose()

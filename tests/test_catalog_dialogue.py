@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
+from sniffer.agent_app.main import CatalogAnswer
 from sniffer.bot.catalog_finder import CatalogFinder
 from sniffer.bot.conversation import Conversation, Found
 from sniffer.bot.store import Dialogue
@@ -93,6 +94,28 @@ async def test_catalog_failure_never_falls_back_to_live_writes() -> None:
     )
     with pytest.raises(RuntimeError):
         await finder(scope())
+    legacy.assert_not_awaited()
+
+
+async def test_agent_admission_or_callback_failure_falls_back_to_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = Found([], status="SQL fallback")
+    legacy = AsyncMock()
+    sql = AsyncMock(return_value=original)
+    monkeypatch.setattr(
+        "sniffer.agent_app.main.search_request",
+        AsyncMock(return_value=CatalogAnswer([], agent_failed=True)),
+    )
+    finder = CatalogFinder(
+        legacy=legacy,
+        listings=sql,
+        settings=lambda: Settings(catalog_mode="catalog"),
+    )
+    dialogue = scope()
+    assert await finder(dialogue) is original
+    assert dialogue.passport is not None
+    sql.assert_awaited_once_with(dialogue.passport.passport)
     legacy.assert_not_awaited()
 
 
