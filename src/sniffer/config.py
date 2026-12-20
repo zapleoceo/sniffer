@@ -5,11 +5,30 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sniffer.domain.join_priority import JoinPriorityPolicy
+
+
+def _vera_console_url(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ""
+    url = urlsplit(value)
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username is not None
+        or url.path not in ("", "/", "/console", "/console/")
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("expected an HTTPS Console URL at / or /console/")
+    path = url.path.rstrip("/")
+    return f"https://{url.netloc}{path}/"
 
 
 def _empty_to_zero(v: object) -> object:
@@ -113,6 +132,7 @@ class Settings(BaseSettings):
     # ключ на две цели означает, что утечка одной обесценивает обе.
     dashboard_session_secret: str = ""
     owner_mcp_token: SecretStr = SecretStr("")
+    dashboard_vera_console_url: Annotated[str, BeforeValidator(_vera_console_url)] = ""
     # Шифрует строку сессии юзербота в БД. Третий секрет, не переиспользуем
     # предыдущие: у шифрования данных в покое другой срок жизни и другой
     # радиус ущерба, чем у подписи cookie.
