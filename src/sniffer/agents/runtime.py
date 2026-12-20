@@ -14,6 +14,7 @@ from copy import deepcopy
 from typing import Any
 
 from sniffer.agents.contracts import AgentError, Model, ReadTools, ToolSpec, Turn
+from sniffer.broker.contracts import valid_tool_call_id
 from sniffer.broker.output import InvalidOutput, check_schema, parse_object
 
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -148,12 +149,7 @@ class ReadAgent:
         current_ids: set[str] = set()
         parsed: list[dict[str, Any]] = []
         for call in turn.calls:
-            if (
-                not isinstance(call.id, str)
-                or not _NAME.fullmatch(call.id)
-                or call.id in used_ids
-                or call.id in current_ids
-            ):
+            if not valid_tool_call_id(call.id) or call.id in used_ids or call.id in current_ids:
                 raise AgentError("duplicate_or_missing_call_id")
             current_ids.add(call.id)
             if call.name not in self._specs:

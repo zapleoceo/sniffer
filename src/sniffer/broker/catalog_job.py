@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 import structlog
 
+from sniffer.broker.contracts import valid_tool_call_id
 from sniffer.broker.primary import cancel_job
 
 log = structlog.get_logger(__name__)
@@ -129,6 +130,6 @@ def _callback_id(body: dict[str, Any]) -> str:
     if body.get("finish_reason") != "tool_calls" or not isinstance(calls, list) or len(calls) != 1:
         raise CatalogJobError("invalid catalog callback")
     call_id = calls[0].get("id")
-    if not isinstance(call_id, str) or not call_id:
+    if not valid_tool_call_id(call_id, max_chars=128):
         raise CatalogJobError("invalid catalog callback id")
     return call_id

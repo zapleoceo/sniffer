@@ -79,6 +79,15 @@ async def test_bad_turn_performs_no_calls(turn: Turn, reason: str) -> None:
     assert gateway.calls == []
 
 
+@pytest.mark.parametrize("call_id", ["call id", "call\nid", "call\x00id", "é", "a" * 4097])
+async def test_invalid_opaque_id_is_rejected_before_a_tool_runs(call_id: str) -> None:
+    gateway = Gateway()
+    call = ToolCall(call_id, CALL.name, CALL.arguments)
+    with pytest.raises(AgentError, match="duplicate_or_missing_call_id"):
+        await agent(Model(Turn("", (call,), "tool_calls")), gateway).run("scooter")
+    assert not gateway.calls
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -386,8 +395,9 @@ async def test_broker_error_does_not_expose_upstream_text() -> None:
     assert "private" not in str(caught.value)
 
 
+@pytest.mark.parametrize("call_id", [CALL.id, "call_generated_" + "aB+/" * 68 + "=="])
 async def test_actual_broker_http_client_roundtrip_with_mcp(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, call_id: str
 ) -> None:
     payloads: list[dict[str, Any]] = []
 
@@ -402,7 +412,9 @@ async def test_actual_broker_http_client_roundtrip_with_mcp(
             return httpx.Response(202, json={"job_id": len(payloads)})
         response: dict[str, Any] = {"status": "done", "finish_reason": "stop", "text": "one"}
         if len(payloads) == 1:
-            response.update(text="", finish_reason="tool_calls", tool_calls=[NATIVE_CALL])
+            response.update(
+                text="", finish_reason="tool_calls", tool_calls=[{**NATIVE_CALL, "id": call_id}]
+            )
         return httpx.Response(200, json=response)
 
     monkeypatch.setattr("sniffer.broker.client.asyncio.sleep", sleep)
@@ -420,7 +432,8 @@ async def test_actual_broker_http_client_roundtrip_with_mcp(
         await broker.aclose()
     assert len(payloads) == 2
     assert payloads[0]["tools"][0]["function"]["name"] == CALL.name
-    assert payloads[1]["messages"][-1]["tool_call_id"] == CALL.id
+    assert payloads[1]["messages"][-2]["tool_calls"][0]["id"] == call_id
+    assert payloads[1]["messages"][-1]["tool_call_id"] == call_id
     assert len(session.calls) == 1
 
 
