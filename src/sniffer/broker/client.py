@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import structlog
 
+from sniffer.broker.agent import AgentPrompt, PromptSource, agent_headers
 from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
 from sniffer.broker.output import InvalidOutput, OutputReason, check_schema, parse_object
@@ -84,6 +85,7 @@ class BrokerClient:
         *,
         usage: UsageSink | None = None,
         catalog_agent: bool = False,
+        prompt_source: PromptSource | None = None,
     ) -> None:
         settings = get_settings()
         self._base_url = settings.broker_url.rstrip("/")
@@ -106,6 +108,16 @@ class BrokerClient:
         # процесс без БД платили за это на ровном месте. Кто хочет учёт —
         # передаёт приёмник (`broker/usage.py::default_usage_sink`).
         self._usage = usage
+        self._prompt_source = prompt_source
+
+    async def _prompt(self) -> AgentPrompt:
+        if self._prompt_source is None:
+            return AgentPrompt()
+        try:
+            return await self._prompt_source()
+        except Exception as exc:
+            log.warning("broker.agent_unavailable", kind=type(exc).__name__)
+            raise BrokerError("Sniffer agent settings unavailable") from None
 
     async def aclose(self) -> None:
         try:
@@ -146,7 +158,7 @@ class BrokerClient:
             try:
                 async with asyncio.timeout(self._timeout_s):
                     body, job_id = await self._catalog_job.turn(
-                        messages, tools, max_tokens, temperature
+                        messages, tools, max_tokens, temperature, self._prompt
                     )
             except (CatalogJobError, TimeoutError) as exc:
                 raise BrokerError(str(exc) or "catalog broker timed out") from None
@@ -162,6 +174,7 @@ class BrokerClient:
             return result
         result, _fell_back = await self._chat(
             messages,
+            agent=await self._prompt(),
             capability=capability,
             response_format=response_format,
             tools=tools,
@@ -176,6 +189,7 @@ class BrokerClient:
         self,
         messages: list[dict[str, Any]],
         *,
+        agent: AgentPrompt,
         capability: str,
         response_format: dict[str, Any] | None,
         tools: list[dict[str, Any]] | None = None,
@@ -197,7 +211,10 @@ class BrokerClient:
         if tool_choice is not None and tools is None:
             raise ValueError("tool_choice requires tools")
         payload: dict[str, Any] = {
-            "messages": messages,
+            "messages": agent.messages(
+                messages, (response_format or {}).get("json_schema", {}).get("name", capability)
+            ),
+            "labels": agent.labels(),
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
@@ -245,7 +262,7 @@ class BrokerClient:
             return None
         subscription = {k: v for k, v in payload.items() if k not in {"max_tokens", "temperature"}}
         subscription["model"] = model
-        subscription["labels"] = {"workflow": "sniffer-primary"}
+        subscription["labels"] = {**payload["labels"], "workflow": "sniffer-primary"}
         subscription["no_shell"] = True
         try:
             reply = await attempt(
@@ -321,8 +338,10 @@ class BrokerClient:
             "json_schema": {"name": schema_name, "strict": True, "schema": schema},
         }
         pin = pinned_model(self._settings, schema_name)
+        agent = await self._prompt()
         result, fell_back = await self._chat(
             messages,
+            agent=agent,
             capability=capability,
             max_tokens=max_tokens,
             temperature=0.1,
@@ -351,6 +370,7 @@ class BrokerClient:
             )
         retry, _ = await self._chat(
             messages,
+            agent=agent,
             capability=capability,
             max_tokens=max_tokens,
             temperature=0.1,
@@ -370,9 +390,16 @@ class BrokerClient:
         Ответ отдаёт `request_id` из `usage_log` брокера — тот же якорь, по
         которому связываются расходы обычных вызовов (docs/dashboard.md).
         """
+        agent = await self._prompt()
         response = await self._client.post(
             f"{self._base_url}/v1/transcribe",
-            headers={"X-Project-Key": self._key},
+            headers={"X-Project-Key": self._key, **agent_headers(agent.labels())},
+            params={"workflow": "sniffer-voice"},
+            data={
+                "context": "SnifferBot: голосовой запрос пользователя для поиска.",
+                "task": "Дословно расшифруй запись на языке оригинала.",
+                "prompt": agent.prompt,
+            },
             files={"file": (filename, audio, "application/octet-stream")},
             timeout=self._timeout_s,
         )
@@ -396,7 +423,7 @@ class BrokerClient:
         response = await self._client.post(
             f"{self._base_url}/v1/jobs",
             params={"capability": capability},
-            headers={"X-Project-Key": self._key},
+            headers={"X-Project-Key": self._key, **agent_headers(payload["labels"])},
             json=payload,
         )
         if response.status_code >= 400:

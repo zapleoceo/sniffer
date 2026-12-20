@@ -38,6 +38,8 @@ async def test_round_trip_accounts_only_finished_jobs(subscription: bool) -> Non
             submissions.append(request)
             assert request.url.params["queue"] == "agent.sniffer"
             body = json.loads(request.content)
+            assert request.headers["X-Agent-Id"] == body["labels"]["agent"] == "sniffer"
+            assert body["messages"][0]["role"] == "system"
             assert body["key_tier"] == "free" and "model" not in body
             assert body["tools"] == CATALOG_TOOLS and body["tool_choice"] == "auto"
             return httpx.Response(202, json={"job_id": len(submissions)})
@@ -82,7 +84,7 @@ async def test_round_trip_accounts_only_finished_jobs(subscription: bool) -> Non
     assert len(continuations) == int(subscription)
     assert accounted == ([1] if subscription else [1, 2])
     if not subscription:
-        assert json.loads(submissions[1].content)["messages"] == HISTORY
+        assert json.loads(submissions[1].content)["messages"][1:] == HISTORY
 
 
 @pytest.mark.parametrize("mismatch", [True, False])

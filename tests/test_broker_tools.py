@@ -85,7 +85,8 @@ async def test_tool_only_reply_and_followup_preserve_native_wire_and_accounting(
         await client.aclose()
     assert submitted[0]["tools"] == TOOLS
     assert submitted[0]["tool_choice"] == "auto"
-    assert submitted[1]["messages"] == history
+    assert submitted[1]["messages"][0]["role"] == "system"
+    assert submitted[1]["messages"][1:] == history
     assert len(accounted) == 2 and all(row.cost_usd == 0.001 for row in accounted)
 
 

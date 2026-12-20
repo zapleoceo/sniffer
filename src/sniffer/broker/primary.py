@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import httpx
 
+from sniffer.broker.agent import agent_headers
+
 
 class PrimaryStopped(RuntimeError):
     def __init__(self, reason: Literal["cap", "access", "uncertain"]) -> None:
@@ -44,7 +46,11 @@ async def attempt(
             response = await client.post(
                 f"{base_url}/v1/jobs",
                 params={"capability": capability},
-                headers={**headers, "Idempotency-Key": str(uuid4())},
+                headers={
+                    **headers,
+                    **agent_headers(payload["labels"]),
+                    "Idempotency-Key": str(uuid4()),
+                },
                 json=payload,
             )
             _guard(response)

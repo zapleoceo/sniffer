@@ -34,6 +34,8 @@ class Broker:
             return httpx.Response(200, json={"state": state})
         if request.method == "POST":
             body = json.loads(request.content)
+            assert request.headers["X-Agent-Id"] == body["labels"]["agent"] == "sniffer"
+            assert request.headers["X-Prompt-Version"] == body["labels"]["prompt_version"]
             self.jobs.append(body)
             self.keys.append(request.headers.get("Idempotency-Key"))
             if body.get("model") == TERRA:
@@ -113,7 +115,11 @@ async def test_terra_success_is_only_job(monkeypatch: pytest.MonkeyPatch) -> Non
     assert fake.keys[0]
     assert "max_tokens" not in fake.jobs[0] and "temperature" not in fake.jobs[0]
     assert fake.jobs[0]["no_shell"] is True
-    assert fake.jobs[0]["labels"] == {"workflow": "sniffer-primary"}
+    assert fake.jobs[0]["labels"] == {
+        "workflow": "sniffer-primary",
+        "agent": "sniffer",
+        "prompt_version": "0",
+    }
 
 
 @pytest.mark.parametrize("mode", ["error", "empty", "invalid", "refusal", "400", "503"])
@@ -304,3 +310,25 @@ def test_primary_model_accepts_subscription_catalog_ids(model: str) -> None:
 def test_primary_model_rejects_other_routes_and_malformed_ids(model: str) -> None:
     with pytest.raises(ValueError):
         Settings(_env_file=None, broker_primary_model=model)  # type: ignore[call-arg]
+
+
+async def test_agent_revision_pinned_per_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from sniffer.broker.agent import AgentPrompt
+
+    fake = Broker("error")
+    c = client(fake, monkeypatch)
+    source = AsyncMock(
+        side_effect=[AgentPrompt(4, "First"), AgentPrompt(5, "Second"), RuntimeError("private")]
+    )
+    c._prompt_source = source
+    await ask(c)
+    await ask(c)
+    with pytest.raises(BrokerError, match="agent settings unavailable"):
+        await ask(c)
+    assert [job["labels"]["prompt_version"] for job in fake.jobs] == ["4", "4", "5", "5"]
+    for job, prefix in zip(fake.jobs, ["First", "First", "Second", "Second"], strict=True):
+        assert job["messages"][0]["content"].startswith(prefix)
+        assert "query_passport" in job["messages"][0]["content"]
+        assert job["messages"][-1]["content"] == "private prompt"

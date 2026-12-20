@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 import structlog
 
+from sniffer.broker.agent import PromptSource, agent_headers
 from sniffer.broker.output import valid_tool_call_id
 from sniffer.broker.primary import cancel_job
 
@@ -39,17 +40,24 @@ class CatalogToolJob:
         tools: list[dict[str, Any]],
         max_tokens: int,
         temperature: float,
+        prompt_source: PromptSource,
     ) -> tuple[dict[str, Any], int]:
         try:
             if len(tools) != len(_TOOLS) or {tool["function"]["name"] for tool in tools} != _TOOLS:
                 raise CatalogJobError("catalog tools differ from allowlist")
             if self._job_id is None:
+                agent = await prompt_source()
                 response = await self._client.post(
                     self._url,
                     params={"queue": "agent.sniffer"},
-                    headers={**self._headers, "Idempotency-Key": str(uuid4())},
+                    headers={
+                        **self._headers,
+                        **agent_headers(agent.labels()),
+                        "Idempotency-Key": str(uuid4()),
+                    },
                     json={
-                        "messages": messages,
+                        "messages": agent.messages(messages, "catalog search"),
+                        "labels": agent.labels(),
                         "tools": tools,
                         "tool_choice": "auto",
                         "key_tier": "free",

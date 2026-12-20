@@ -19,7 +19,7 @@ import httpx
 import structlog
 
 from sniffer.broker.client import BrokerClient, BrokerError
-from sniffer.broker.usage import default_usage_sink
+from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.config import get_settings
 from sniffer.domain.housing_rooms import read_bedrooms, read_total_rooms
 from sniffer.domain.passport import (
@@ -158,7 +158,9 @@ class QueryIntake:
         return merged, removes_floor
 
     async def _ask(self, text: str, *, current: Passport | None = None) -> dict[str, Any]:
-        broker = self._broker or BrokerClient(usage=default_usage_sink)
+        broker = self._broker or BrokerClient(
+            usage=default_usage_sink, prompt_source=current_prompt
+        )
         self._broker = broker
         context = (
             "\nТекущий поиск: "

@@ -5,6 +5,14 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from sniffer.db.models.base import Base
 
+broker_agent_prompts = Table(
+    "broker_agent_prompts",
+    Base.metadata,
+    Column("version", BigInteger, primary_key=True, autoincrement=False),
+    Column("prompt", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
 catalog_agent_settings = Table(
     "catalog_agent_settings",
     Base.metadata,
