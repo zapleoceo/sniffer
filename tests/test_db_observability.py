@@ -386,3 +386,18 @@ async def test_summary_counts_on_an_empty_base(db_session: AsyncSession) -> None
     assert summary["users"] == 0
     assert summary["listings_fresh"] == 0
     assert summary["chats_active"] == 0
+
+
+async def test_summary_can_skip_the_exact_raw_count(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = StatsRepository(db_session)
+
+    async def refuse_raw_count() -> int:
+        pytest.fail("overview summary must not count raw messages inline")
+
+    monkeypatch.setattr(repo, "raw_total", refuse_raw_count)
+    summary = await repo.summary(include_raw=False)
+
+    assert "raw_messages" not in summary
+    assert summary["listings"] == 0

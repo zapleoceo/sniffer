@@ -69,7 +69,8 @@ def test_owner_tools_require_separate_credential(owner_app: TestClient) -> None:
 
 
 def test_reads_existing_overview(owner_app: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def overview() -> data.Overview:
+    async def overview(*, bounded_raw_count: bool) -> data.Overview:
+        assert bounded_raw_count
         return data.Overview(stats={"listings": 5}, cost_totals={"cost_usd": Decimal("0.00019")})
 
     monkeypatch.setattr(data, "overview", overview)

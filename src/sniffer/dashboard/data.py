@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -159,15 +160,15 @@ class UserDetail:
     dialog: list[DialogMessage] = field(default_factory=list)
 
 
-async def overview() -> Overview:
+async def overview(*, bounded_raw_count: bool = False) -> Overview:
     """Всё, что показывает главная. Одна сессия — один снимок состояния."""
     async with session_scope() as session:
         requests = await ClientRequestRepository(session).recent(limit=RECENT_REQUESTS)
         costs = await BrokerCallRepository(session).cost_by_request(
             [request.id for request in requests]
         )
-        return Overview(
-            stats=await StatsRepository(session).summary(),
+        snapshot = Overview(
+            stats=await StatsRepository(session).summary(include_raw=not bounded_raw_count),
             request_totals=await ClientRequestRepository(session).totals(),
             cost_totals=await BrokerCallRepository(session).totals(),
             users=await UserRepository(session).recent(),
@@ -175,6 +176,15 @@ async def overview() -> Overview:
             requests=[_row(request, costs) for request in requests],
             session=await TelegramSessionRepository(session).active_state(),
         )
+    if bounded_raw_count:
+        # Under I/O pressure an exact count can take longer than all the other
+        # overview queries together. Keep its timeout outside the main snapshot.
+        try:
+            async with asyncio.timeout(2), session_scope() as session:
+                snapshot.stats["raw_messages"] = await StatsRepository(session).raw_total()
+        except TimeoutError:
+            pass
+    return snapshot
 
 
 async def inventory(*, now: datetime | None = None) -> Inventory:
