@@ -22,11 +22,11 @@ import structlog
 from fastapi import Cookie, FastAPI, Form, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from sniffer.catalog_mcp.address import MOUNT, PERSONAL_PATH, PUBLIC_HOST
+from sniffer.catalog_mcp.address import MOUNT, OWNER_PATH, PERSONAL_PATH, PUBLIC_HOST
 from sniffer.catalog_mcp.server import make_server
 from sniffer.catalog_mcp.watch_tools import bearer_token
 from sniffer.config import get_settings
-from sniffer.dashboard import auth, data, inventory, reauth, views
+from sniffer.dashboard import auth, data, inventory, owner_mcp, reauth, views
 from sniffer.dashboard.html import error_page, esc, login_page
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.catalog_watches import CatalogWatchRepository
@@ -135,12 +135,18 @@ def create_app() -> FastAPI:
     # ещё одна страница, которая обязана быть закрытой, и однажды не будет.
     catalog = make_server()
     personal = make_server(personal=True)
+    owner = owner_mcp.make_server()
     catalog_http = catalog.streamable_http_app()
     catalog_http.router.routes.extend(personal.streamable_http_app().router.routes)
+    catalog_http.router.routes.extend(owner.streamable_http_app().router.routes)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with catalog.session_manager.run(), personal.session_manager.run():
+        async with (
+            catalog.session_manager.run(),
+            personal.session_manager.run(),
+            owner.session_manager.run(),
+        ):
             yield
 
     app = FastAPI(
@@ -160,6 +166,13 @@ def create_app() -> FastAPI:
         Middleware, а не установка в каждом хендлере: забытый хендлер — это
         страница без CSP, и заметить это по диффу невозможно.
         """
+        if request.url.path.rstrip("/") == MOUNT + OWNER_PATH:
+            if request.url.hostname != PUBLIC_HOST:
+                return _json(421, {"error": "Invalid Host header."})
+            if not owner_mcp.authorized(bearer_token(request)):
+                return _json(
+                    401, {"error": "Owner MCP key required."}, {"WWW-Authenticate": "Bearer"}
+                )
         if request.url.path == MOUNT + PERSONAL_PATH:
             if request.url.hostname != PUBLIC_HOST:
                 return _json(421, {"error": "Invalid Host header."})

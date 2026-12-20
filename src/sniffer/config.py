@@ -6,7 +6,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sniffer.domain.join_priority import JoinPriorityPolicy
@@ -112,6 +112,7 @@ class Settings(BaseSettings):
     # Подписывает НАШУ cookie. Отдельный секрет от BOT_TOKEN намеренно: один
     # ключ на две цели означает, что утечка одной обесценивает обе.
     dashboard_session_secret: str = ""
+    owner_mcp_token: SecretStr = SecretStr("")
     # Шифрует строку сессии юзербота в БД. Третий секрет, не переиспользуем
     # предыдущие: у шифрования данных в покое другой срок жизни и другой
     # радиус ущерба, чем у подписи cookie.
