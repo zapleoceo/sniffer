@@ -14,8 +14,7 @@ from copy import deepcopy
 from typing import Any
 
 from sniffer.agents.contracts import AgentError, Model, ReadTools, ToolSpec, Turn
-from sniffer.broker.contracts import valid_tool_call_id
-from sniffer.broker.output import InvalidOutput, check_schema, parse_object
+from sniffer.broker.output import InvalidOutput, check_schema, parse_object, valid_tool_call_id
 
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 

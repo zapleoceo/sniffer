@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from jsonschema import ValidationError
 from jsonschema.validators import validator_for
@@ -24,6 +24,15 @@ class InvalidOutput(ValueError):
     def __init__(self, reason: OutputReason) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+def valid_tool_call_id(value: object, *, max_chars: int = 4096) -> TypeGuard[str]:
+    """Correlation IDs are opaque; some API providers embed continuation metadata."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= max_chars
+        and all("!" <= char <= "~" for char in value)
+    )
 
 
 def check_schema(schema: dict[str, Any]) -> None:

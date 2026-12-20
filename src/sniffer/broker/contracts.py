@@ -7,19 +7,10 @@ Postgres. Поэтому тип приёмника учёта живёт в мо
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from sniffer.broker.client import BrokerResult
-
-
-def valid_tool_call_id(value: object, *, max_chars: int = 4096) -> TypeGuard[str]:
-    """Correlation IDs are opaque; some API providers embed continuation metadata."""
-    return (
-        isinstance(value, str)
-        and 0 < len(value) <= max_chars
-        and all("!" <= char <= "~" for char in value)
-    )
 
 
 class UsageSink(Protocol):

@@ -9,7 +9,7 @@ from uuid import uuid4
 import httpx
 import structlog
 
-from sniffer.broker.contracts import valid_tool_call_id
+from sniffer.broker.output import valid_tool_call_id
 from sniffer.broker.primary import cancel_job
 
 log = structlog.get_logger(__name__)
