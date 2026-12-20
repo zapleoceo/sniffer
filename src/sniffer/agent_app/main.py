@@ -18,6 +18,7 @@ from sniffer.broker.client import BrokerClient
 from sniffer.broker.usage import default_usage_sink
 from sniffer.config import get_settings
 from sniffer.db.repositories.agent_requests import AgentRequestRepository
+from sniffer.db.repositories.catalog_settings import CatalogSettingsRepository
 from sniffer.domain.catalog import CatalogObservation
 from sniffer.search.currency import usd_vnd_rate
 from sniffer.search.relevance import rank_items
@@ -46,33 +47,39 @@ async def search_request(
     gateway = MainGateway(MainIdentity(user_id, request_id, version, allow_collection))
     async with gateway.sessions() as db:
         request = await AgentRequestRepository(db).owned(user_id, request_id, version)
+        policy = None
+        if not request.passport.attributes.get("model"):
+            revision, policy = await CatalogSettingsRepository(db).current()
+            if revision == 0:
+                policy = policy.model_copy(
+                    update={"deadline_s": get_settings().catalog_agent_deadline_s}
+                )
     # A named model is already an exact executable request. Asking a second
     # model merely to read the same bound rows added latency and could not alter
     # server-owned criteria. The agent loop remains for broad requests where a
     # coverage summary is useful.
     broker = (
         None
-        if request.passport.attributes.get("model")
+        if policy is None or not policy.enabled
         else BrokerClient(usage=default_usage_sink, catalog_agent=True)
     )
-    agent_deadline_s = get_settings().catalog_agent_deadline_s if broker is not None else 18
+    agent_deadline_s = policy.deadline_s if broker is not None and policy is not None else 18
     agent_failed = False
     try:
         async with asyncio.timeout(agent_deadline_s + 7), connect(gateway) as session:
-            if broker is not None:
+            if broker is not None and policy is not None:
                 tools = frozenset(spec.name for spec in gateway.specs)
                 runtime = ReadAgent(
                     BrokerModel(broker),
                     McpReadTools(session, allowed_read_tools=tools),
                     gateway.specs,
                     allowed_read_tools=tools,
-                    deadline_s=agent_deadline_s,
+                    max_turns=policy.max_turns,
+                    max_calls=policy.max_calls,
+                    deadline_s=policy.deadline_s,
                 )
                 try:
-                    await runtime.run(
-                        "Read catalog_search and catalog_coverage for the bound request. "
-                        "Do not invent or modify search conditions. Summarize availability."
-                    )
+                    await runtime.run(policy.prompt)
                 except Exception as exc:
                     # Broker failure never enables external sources or a different model.
                     log.warning("catalog.agent_fallback", kind=type(exc).__name__)

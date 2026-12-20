@@ -223,6 +223,7 @@ listing_cleanup_events                   # 026: журнал уборки пер
 catalog_watch_credentials               # 027: hashes only; free catalog-watch authentication
 catalog_watches                                     # 027: no historic backlog on watch creation
 catalog_watch_delivered                 # 027: cross-watch duplicate delivery guard
+catalog_agent_settings                  # 028: owner-managed catalogue agent revisions
 SENTINELS
 }
 

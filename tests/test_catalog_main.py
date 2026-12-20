@@ -17,6 +17,7 @@ from sniffer.agent_app.main_gateway import MainGateway, collection_scope
 from sniffer.agents.runtime import ReadAgent
 from sniffer.broker.client import BrokerResult
 from sniffer.config import Settings
+from sniffer.domain.catalog_settings import CatalogSettings
 from sniffer.domain.passport import Budget, Category, Currency, Intent, Passport
 from sniffer.domain.records import StoredPassport
 
@@ -34,6 +35,9 @@ def repos(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     tasks.status_for.return_value = []
     tasks.enqueue.return_value = 22
     session = AsyncMock()
+    settings = AsyncMock()
+    settings.current.return_value = (0, CatalogSettings())
+    monkeypatch.setattr(main, "CatalogSettingsRepository", lambda s: settings)
 
     @asynccontextmanager
     async def sessions() -> Any:
@@ -55,6 +59,7 @@ def repos(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "sessions": sessions,
         "session": session,
         "stored": stored,
+        "settings": settings,
     }
 
 
@@ -286,3 +291,26 @@ async def test_missing_usd_rate_is_not_silently_ignored(
     monkeypatch.setattr(main, "usd_vnd_rate", AsyncMock(return_value=None))
     answer = await main.search_request(7, 9, 2, allow_collection=False)
     assert not answer.items and "курс" in (answer.status or "")
+
+
+async def test_broad_search_reloads_owner_policy_without_changing_scope(
+    repos: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = MainGateway(MainIdentity(7, 9, 2, False), repos["sessions"])
+    monkeypatch.setattr(main, "MainGateway", lambda identity: gateway)
+    broker = AsyncMock()
+    factory = Mock(return_value=broker)
+    monkeypatch.setattr(main, "BrokerClient", factory)
+    agent = Mock(return_value=AsyncMock())
+    monkeypatch.setattr(main, "ReadAgent", agent)
+    custom = CatalogSettings(prompt="Проверить наличие", max_turns=5, max_calls=7, deadline_s=60)
+    repos["settings"].current.side_effect = [(1, custom), (2, CatalogSettings(enabled=False))]
+    for _ in range(2):
+        await main.search_request(7, 9, 2, allow_collection=False)
+    factory.assert_called_once()
+    agent.return_value.run.assert_awaited_once_with(custom.prompt)
+    assert agent.call_args.kwargs["deadline_s"] == 60
+    assert agent.call_args.kwargs["max_turns"] == 5
+    assert agent.call_args.kwargs["max_calls"] == 7
+    assert repos["catalog"].search.await_count == 2
+    repos["tasks"].enqueue.assert_not_awaited()

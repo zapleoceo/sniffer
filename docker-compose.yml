@@ -133,6 +133,7 @@ services:
     command: python -m sniffer.dashboard
     # Show the queue in the same order in which the collector reserves it.
     environment:
+      CATALOG_MODE: ${CATALOG_MODE:-listings}
       JOIN_PRIORITY_ENABLED: "${JOIN_PRIORITY_ENABLED:-true}"
       JOIN_PREVIEW_SCAN_ENABLED: "${JOIN_PREVIEW_SCAN_ENABLED:-true}"
     ports:

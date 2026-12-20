@@ -17,7 +17,7 @@ from pydantic import BaseModel, SkipValidation
 
 from sniffer.catalog_mcp.address import OWNER_PATH, PUBLIC_HOST
 from sniffer.config import get_settings
-from sniffer.dashboard import auth, data, reauth
+from sniffer.dashboard import auth, catalog_settings, data, reauth
 from sniffer.dashboard.inventory import TEXT_PREVIEW
 
 log = structlog.get_logger(__name__)
@@ -174,5 +174,34 @@ def make_server() -> FastMCP:
                 message="Проверьте код или пароль. Если срок вышел, начните заново.",
             )
         return SessionStep(status="saved")
+
+    @owner.tool(annotations=READ_ONLY)
+    async def agent_settings() -> dict[str, Any]:
+        """Read the current catalogue model settings and deployment scope."""
+        return await read(catalog_settings.current)
+
+    @owner.tool(annotations=REAUTH)
+    async def agent_settings_update(
+        expected_version: SkipValidation[int],
+        enabled: SkipValidation[bool],
+        prompt: SkipValidation[str],
+        max_turns: SkipValidation[int],
+        max_calls: SkipValidation[int],
+        deadline_s: SkipValidation[int],
+    ) -> dict[str, Any]:
+        """Save a complete catalogue configuration if the displayed version is current."""
+        try:
+            async with asyncio.timeout(5):
+                return await catalog_settings.update(
+                    expected_version,
+                    enabled=enabled,
+                    prompt=prompt,
+                    max_turns=max_turns,
+                    max_calls=max_calls,
+                    deadline_s=deadline_s,
+                )
+        except Exception as exc:
+            log.warning("owner_mcp.settings_failed", kind=type(exc).__name__)
+            raise RuntimeError("Sniffer owner settings unavailable.") from None
 
     return owner

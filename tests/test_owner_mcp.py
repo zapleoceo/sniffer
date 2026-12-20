@@ -56,12 +56,16 @@ def test_owner_tools_require_separate_credential(owner_app: TestClient) -> None:
         "request_detail",
         "user_detail",
         "session_status",
+        "agent_settings",
+        "agent_settings_update",
         "reject_retry",
         "session_start",
         "session_verify",
     }
     public_tools = rpc(owner_app, "tools/list", path="/mcp/catalog").json()["result"]["tools"]
-    assert "session_verify" not in {tool["name"] for tool in public_tools}
+    assert {"session_verify", "agent_settings", "agent_settings_update"}.isdisjoint(
+        tool["name"] for tool in public_tools
+    )
 
 
 def test_reads_existing_overview(owner_app: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,3 +120,46 @@ def test_session_handoff_and_error_do_not_echo_secrets(
         ]
         == "saved"
     )
+
+
+def test_owner_catalog_settings(owner_app: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from sniffer.dashboard import catalog_settings
+    from sniffer.domain.catalog_settings import CatalogSettings
+
+    db = AsyncMock()
+    repo = AsyncMock()
+    repo.current.return_value = (0, CatalogSettings())
+    repo.append.side_effect = [1, None]
+
+    @asynccontextmanager
+    async def sessions() -> AsyncIterator[Any]:
+        yield db
+
+    monkeypatch.setattr(catalog_settings, "session_scope", sessions)
+    monkeypatch.setattr(catalog_settings, "CatalogSettingsRepository", lambda s: repo)
+
+    def call(name: str, **kw: object) -> dict[str, Any]:
+        result = rpc(owner_app, "tools/call", {"name": name, "arguments": kw}).json()["result"]
+        assert not result.get("isError")
+        return dict(result["structuredContent"])
+
+    current = call("agent_settings")
+    assert current["version"] == 0 and current["queue"] == "agent.sniffer"
+    values = dict(
+        expected_version=0, enabled=False, prompt=" Поиск ", max_turns=4, max_calls=6, deadline_s=9
+    )
+    update = "agent_settings_update"
+    assert call(update, **{**values, "prompt": "   "}) == {"error": "invalid_settings"}
+    assert call(update, **{**values, "max_calls": True}) == {"error": "invalid_settings"}
+    assert call(update, **{**values, "expected_version": -1}) == {"error": "invalid_settings"}
+    assert call(update, **{**values, "deadline_s": 61}) == {"error": "invalid_settings"}
+    repo.append.assert_not_awaited()
+    changed = call(update, **values)
+    assert changed["version"] == 1 and changed["enabled"] is False
+    assert changed["prompt"] == "Поиск"
+    assert call(update, **values) == {"error": "version_conflict"}
+    db.commit.assert_awaited_once()
