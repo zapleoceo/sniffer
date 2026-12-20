@@ -16,6 +16,7 @@ from sniffer.agents.mcp import McpReadTools
 from sniffer.agents.runtime import ReadAgent
 from sniffer.broker.client import BrokerClient
 from sniffer.broker.usage import default_usage_sink
+from sniffer.config import get_settings
 from sniffer.db.repositories.agent_requests import AgentRequestRepository
 from sniffer.domain.catalog import CatalogObservation
 from sniffer.search.currency import usd_vnd_rate
@@ -54,9 +55,10 @@ async def search_request(
         if request.passport.attributes.get("model")
         else BrokerClient(usage=default_usage_sink, catalog_agent=True)
     )
+    agent_deadline_s = get_settings().catalog_agent_deadline_s if broker is not None else 18
     agent_failed = False
     try:
-        async with asyncio.timeout(25), connect(gateway) as session:
+        async with asyncio.timeout(agent_deadline_s + 7), connect(gateway) as session:
             if broker is not None:
                 tools = frozenset(spec.name for spec in gateway.specs)
                 runtime = ReadAgent(
@@ -64,7 +66,7 @@ async def search_request(
                     McpReadTools(session, allowed_read_tools=tools),
                     gateway.specs,
                     allowed_read_tools=tools,
-                    deadline_s=18,
+                    deadline_s=agent_deadline_s,
                 )
                 try:
                     await runtime.run(

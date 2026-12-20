@@ -152,6 +152,7 @@ class Settings(BaseSettings):
     )
     # Internal users.id, NOT Telegram IDs. Empty pilot list enables nobody.
     catalog_pilot_user_ids: tuple[int, ...] = ()
+    catalog_agent_deadline_s: int = Field(default=18, ge=1, le=60)
     agent_collector_enabled: bool = False
     agent_collector_interval_s: int = Field(default=3600, ge=3600, le=86400)
     # Периодический обход доски Chotot в общий каталог `listings`
