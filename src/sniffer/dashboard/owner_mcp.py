@@ -78,7 +78,11 @@ def make_server() -> FastMCP:
     @owner.tool(annotations=READ_ONLY)
     async def overview() -> dict[str, Any]:
         """Recent requests, users, collection totals, spend and current userbot state."""
-        return dict(_wire(await read(data.overview)))
+
+        async def owner_overview() -> data.Overview:
+            return await data.overview(bounded_raw_count=True)
+
+        return dict(_wire(await read(owner_overview, budget_s=15)))
 
     @owner.tool(annotations=READ_ONLY)
     async def inventory() -> dict[str, Any]:
