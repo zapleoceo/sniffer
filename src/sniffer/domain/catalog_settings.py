@@ -15,7 +15,7 @@ class CatalogSettings(BaseModel):
     )
     max_turns: int = Field(default=3, ge=2, le=8)
     max_calls: int = Field(default=4, ge=1, le=12)
-    deadline_s: int = Field(default=18, ge=1, le=20)
+    deadline_s: int = Field(default=18, ge=1, le=60)
 
     @field_validator("prompt")
     @classmethod

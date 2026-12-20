@@ -156,7 +156,7 @@ def test_owner_catalog_settings(owner_app: TestClient, monkeypatch: pytest.Monke
     assert call(update, **{**values, "prompt": "   "}) == {"error": "invalid_settings"}
     assert call(update, **{**values, "max_calls": True}) == {"error": "invalid_settings"}
     assert call(update, **{**values, "expected_version": -1}) == {"error": "invalid_settings"}
-    assert call(update, **{**values, "deadline_s": 21}) == {"error": "invalid_settings"}
+    assert call(update, **{**values, "deadline_s": 61}) == {"error": "invalid_settings"}
     repo.append.assert_not_awaited()
     changed = call(update, **values)
     assert changed["version"] == 1 and changed["enabled"] is False

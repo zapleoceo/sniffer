@@ -11,6 +11,8 @@ from sniffer.domain.catalog_settings import CatalogSettings
 
 
 def _view(version: int, value: CatalogSettings) -> dict[str, Any]:
+    if version == 0:
+        value = value.model_copy(update={"deadline_s": get_settings().catalog_agent_deadline_s})
     return {
         **value.model_dump(),
         "version": version,

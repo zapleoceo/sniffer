@@ -16,6 +16,7 @@ from sniffer.agents.mcp import McpReadTools
 from sniffer.agents.runtime import ReadAgent
 from sniffer.broker.client import BrokerClient
 from sniffer.broker.usage import default_usage_sink
+from sniffer.config import get_settings
 from sniffer.db.repositories.agent_requests import AgentRequestRepository
 from sniffer.db.repositories.catalog_settings import CatalogSettingsRepository
 from sniffer.domain.catalog import CatalogObservation
@@ -48,7 +49,11 @@ async def search_request(
         request = await AgentRequestRepository(db).owned(user_id, request_id, version)
         policy = None
         if not request.passport.attributes.get("model"):
-            _, policy = await CatalogSettingsRepository(db).current()
+            revision, policy = await CatalogSettingsRepository(db).current()
+            if revision == 0:
+                policy = policy.model_copy(
+                    update={"deadline_s": get_settings().catalog_agent_deadline_s}
+                )
     # A named model is already an exact executable request. Asking a second
     # model merely to read the same bound rows added latency and could not alter
     # server-owned criteria. The agent loop remains for broad requests where a
@@ -58,9 +63,10 @@ async def search_request(
         if policy is None or not policy.enabled
         else BrokerClient(usage=default_usage_sink, catalog_agent=True)
     )
+    agent_deadline_s = policy.deadline_s if broker is not None and policy is not None else 18
     agent_failed = False
     try:
-        async with asyncio.timeout(25), connect(gateway) as session:
+        async with asyncio.timeout(agent_deadline_s + 7), connect(gateway) as session:
             if broker is not None and policy is not None:
                 tools = frozenset(spec.name for spec in gateway.specs)
                 runtime = ReadAgent(
