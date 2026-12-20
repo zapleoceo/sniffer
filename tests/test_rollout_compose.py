@@ -35,7 +35,7 @@ def test_public_bot_answers_from_the_listings_catalogue() -> None:
     """Владелец 12.09.2026: ответ — из своей базы, без живого обхода групп."""
     bot = _service_block("bot")
 
-    assert "CATALOG_MODE: listings" in bot
+    assert "CATALOG_MODE: ${CATALOG_MODE:-listings}" in bot
     assert 'AGENT_COLLECTOR_ENABLED: "true"' in bot
 
 

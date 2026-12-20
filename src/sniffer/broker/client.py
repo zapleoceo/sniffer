@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import structlog
 
+from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
 from sniffer.broker.output import InvalidOutput, OutputReason, check_schema, parse_object
 from sniffer.broker.pins import pinned_model
@@ -82,6 +83,7 @@ class BrokerClient:
         client: httpx.AsyncClient | None = None,
         *,
         usage: UsageSink | None = None,
+        catalog_agent: bool = False,
     ) -> None:
         settings = get_settings()
         self._base_url = settings.broker_url.rstrip("/")
@@ -89,6 +91,13 @@ class BrokerClient:
         self._timeout_s = settings.broker_timeout_s
         self._settings = settings
         self._client = client or httpx.AsyncClient(timeout=30.0)
+        self._catalog_job = (
+            CatalogToolJob(
+                self._client, self._base_url, self._key, settings.broker_primary_cancel_timeout_s
+            )
+            if catalog_agent
+            else None
+        )
         # Приёмник учёта внедряется и только внедряется. Раньше здесь стояло
         # «None означает учёт по умолчанию», и `default_usage_sink` брался
         # импортом из `broker.usage` — а тот тянет `db.engine` и репозитории.
@@ -99,7 +108,13 @@ class BrokerClient:
         self._usage = usage
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        try:
+            if self._catalog_job is not None:
+                await self._catalog_job.cancel()
+        except PrimaryStopped as exc:
+            log.warning("broker.catalog_cancel_unconfirmed", reason=exc.reason)
+        finally:
+            await self._client.aclose()
 
     async def chat(
         self,
@@ -119,6 +134,32 @@ class BrokerClient:
         её отказе (квота, 400 на неизвестное имя, тайм-аут) возвращает ошибку,
         а не цепочку. Поэтому бот не молчит: один повтор без закрепления.
         """
+        if self._catalog_job is not None:
+            if (
+                capability != "chat:sales"
+                or tools is None
+                or tool_choice not in (None, "auto")
+                or model is not None
+                or response_format is not None
+            ):
+                raise BrokerError("unsupported catalog agent request")
+            try:
+                async with asyncio.timeout(self._timeout_s):
+                    body, job_id = await self._catalog_job.turn(
+                        messages, tools, max_tokens, temperature
+                    )
+            except (CatalogJobError, TimeoutError) as exc:
+                raise BrokerError(str(exc) or "catalog broker timed out") from None
+            result = _result(body, job_id)
+            if body["status"] == "done":
+                await self._account(capability, result)
+                log.info(
+                    "broker.catalog_job_completed",
+                    job_id=job_id,
+                    provider=result.provider,
+                    model_served=body.get("model_served"),
+                )
+            return result
         result, _fell_back = await self._chat(
             messages,
             capability=capability,

@@ -113,7 +113,7 @@ services:
     # режимом на выбор, но публичный путь на нём больше не держится.
     environment:
       <<: *broker-environment
-      CATALOG_MODE: listings
+      CATALOG_MODE: ${CATALOG_MODE:-listings}
       AGENT_COLLECTOR_ENABLED: "true"
     mem_limit: ${SNIFFER_MEM_BOT:-256m}
 
