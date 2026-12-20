@@ -3,10 +3,10 @@ from collections.abc import Iterator
 import pytest
 from fastapi.testclient import TestClient
 
-from sniffer.config import reload_settings
+from sniffer.config import Settings, reload_settings
 from sniffer.dashboard.app import create_app
 
-VERA = "https://vera.example/console/"
+VERA = "https://my.zapleo.com/"
 
 
 @pytest.fixture
@@ -75,3 +75,17 @@ def test_migration_leaves_service_routes_in_place(migrated: TestClient) -> None:
     assert catalog.status_code == 200
     assert catalog.json()["result"]["tools"]
     assert migrated.get("/static/database.js").status_code == 410
+
+
+@pytest.mark.parametrize(
+    ("configured", "normalized"),
+    [
+        ("https://my.zapleo.com", "https://my.zapleo.com/"),
+        ("https://my.zapleo.com/", "https://my.zapleo.com/"),
+        ("https://vera.example/console", "https://vera.example/console/"),
+        ("https://vera.example/console/", "https://vera.example/console/"),
+    ],
+)
+def test_console_url_accepts_public_and_prefixed_routes(configured: str, normalized: str) -> None:
+    settings = Settings(dashboard_vera_console_url=configured)
+    assert settings.dashboard_vera_console_url == normalized

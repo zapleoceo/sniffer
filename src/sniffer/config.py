@@ -22,12 +22,13 @@ def _vera_console_url(value: str) -> str:
         url.scheme != "https"
         or not url.hostname
         or url.username is not None
-        or url.path not in ("/console", "/console/")
+        or url.path not in ("", "/", "/console", "/console/")
         or url.query
         or url.fragment
     ):
-        raise ValueError("expected an HTTPS URL ending with /console/")
-    return f"https://{url.netloc}/console/"
+        raise ValueError("expected an HTTPS Console URL at / or /console/")
+    path = url.path.rstrip("/")
+    return f"https://{url.netloc}{path}/"
 
 
 def _empty_to_zero(v: object) -> object:
