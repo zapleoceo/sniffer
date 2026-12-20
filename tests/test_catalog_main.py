@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sniffer.agent_app import main, main_gateway
 from sniffer.agent_app.contracts import MainIdentity
 from sniffer.agent_app.main_gateway import MainGateway, collection_scope
+from sniffer.agents.runtime import ReadAgent
 from sniffer.broker.client import BrokerResult
 from sniffer.config import Settings
 from sniffer.domain.passport import Budget, Category, Currency, Intent, Passport
@@ -227,7 +228,7 @@ async def test_catalog_agent_deadline_reserves_seven_seconds_for_mcp(
     broker = AsyncMock()
     broker.chat.return_value = BrokerResult(text="done", finish_reason="stop")
     timeout = Mock(wraps=asyncio.timeout)
-    runtime = Mock(wraps=main.ReadAgent)
+    runtime = Mock(wraps=ReadAgent)
     monkeypatch.setattr(main, "MainGateway", lambda identity: gateway)
     monkeypatch.setattr(main, "BrokerClient", lambda **kw: broker)
     monkeypatch.setattr(main, "ReadAgent", runtime)
