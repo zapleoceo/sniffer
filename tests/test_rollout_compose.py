@@ -107,7 +107,7 @@ def test_deploy_includes_profile_and_rejects_idle_public_collector() -> None:
 
     assert 'COMPOSE_PROFILE_ARGS="--profile agent-catalog"' in deploy
     assert "docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans" in deploy
-    assert 's.catalog_mode in ("catalog", "listings")' in deploy
+    assert 's.catalog_mode in ("catalog", "listings", "listings_pilot")' in deploy
     assert "s.agent_collector_enabled" in deploy
     assert "s.broker_project_key.strip()" in deploy
 

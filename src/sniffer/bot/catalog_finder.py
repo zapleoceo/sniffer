@@ -27,6 +27,12 @@ class Answer(Protocol):
     @property
     def deferred(self) -> bool: ...
 
+    @property
+    def capped(self) -> bool: ...
+
+    @property
+    def usd_vnd(self) -> float | None: ...
+
 
 class CatalogSearch(Protocol):
     async def __call__(
@@ -70,7 +76,18 @@ class CatalogFinder:
             raise ValueError("invalid_request_scope")
         settings = self._settings()
         mode = settings.catalog_mode
-        if mode == "listings":
+        if mode in ("listings", "listings_pilot"):
+            if (
+                mode == "listings_pilot"
+                and dialogue.user_id in settings.catalog_pilot_user_ids
+                and not current.passport.attributes.get("model")
+            ):
+                try:
+                    trial = await self._search(dialogue, allow_collection=False)
+                    if trial.items:
+                        return trial
+                except (CatalogAgentUnavailable, TimeoutError):
+                    log.info("bot.listings_pilot_fallback")
             # Собственный каталог: SQL по `listings` без модели, без обхода
             # источников и без очереди сбора. Паспорт берётся из загруженного
             # `Dialogue` — та же серверная идентичность, что и у других путей.
@@ -109,4 +126,6 @@ class CatalogFinder:
             sources=tuple(sorted({item.source for item in answer.items})),
             status=answer.status,
             deferred=answer.deferred,
+            capped=answer.capped,
+            usd_vnd=answer.usd_vnd,
         )

@@ -22,6 +22,7 @@ UNSUPPORTED_BUDGET = (
     "Каталог пока умеет строго проверять бюджет только в VND и USD. "
     "Укажите бюджет в одной из этих валют."
 )
+CATALOG_READ_LIMIT = 20
 
 
 def _unsupported_budget(passport: Passport) -> bool:
@@ -125,7 +126,7 @@ class MainGateway:
                 max_price_vnd=maximum,
                 brand=scope.criteria.brand,
                 model=scope.criteria.model,
-                limit=20,
+                limit=CATALOG_READ_LIMIT,
             )
             # A compact tool result; full source payload never enters the model context.
             return {

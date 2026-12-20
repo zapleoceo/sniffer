@@ -127,7 +127,9 @@ class Settings(BaseSettings):
     # детерминированный SQL по `listings`, без модели и без обхода источников.
     # `catalog` — проверенный каталог агента (`agent_app`), `legacy` — живой
     # поиск по источникам (docs/catalog-dialogue.md).
-    catalog_mode: Literal["legacy", "shadow", "pilot", "catalog", "listings"] = "legacy"
+    catalog_mode: Literal["legacy", "shadow", "pilot", "catalog", "listings", "listings_pilot"] = (
+        "legacy"
+    )
     # Internal users.id, NOT Telegram IDs. Empty pilot list enables nobody.
     catalog_pilot_user_ids: tuple[int, ...] = ()
     agent_collector_enabled: bool = False

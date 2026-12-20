@@ -77,9 +77,12 @@ def _planner() -> ClarificationPlanner | None:
 
     Каждый шаг сужения повторяет поиск, чтобы пересчитать счёт. Это дёшево на SQL
     по `listings` и дорого на живом поиске (модель и обход источников на каждый
-    вопрос), поэтому на других режимах планировщика нет.
+    вопрос), поэтому живой поиск планировщик не использует. Пилот каталога
+    сохраняет тот же сценарий уточнения и SQL для запросов вне пилота.
     """
-    return ClarificationPlanner() if get_settings().catalog_mode == "listings" else None
+    if get_settings().catalog_mode in ("listings", "listings_pilot"):
+        return ClarificationPlanner()
+    return None
 
 
 def conversation() -> Conversation:

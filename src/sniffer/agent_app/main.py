@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import structlog
 
 from sniffer.agent_app.contracts import MainIdentity
-from sniffer.agent_app.main_gateway import MainGateway
+from sniffer.agent_app.main_gateway import CATALOG_READ_LIMIT, MainGateway
 from sniffer.agent_app.mcp_server import connect
 from sniffer.agents.broker_model import BrokerModel
 from sniffer.agents.mcp import McpReadTools
@@ -31,6 +31,8 @@ class CatalogAnswer:
     status: str | None = None
     deferred: bool = False
     agent_failed: bool = False
+    capped: bool = False
+    usd_vnd: float | None = None
 
 
 async def search_request(
@@ -87,7 +89,14 @@ async def search_request(
                     "Не удалось проверить курс для бюджета в долларах. "
                     "Попробуйте позже или укажите бюджет в донгах."
                 )
-            return CatalogAnswer(items, status, gateway.waiting, agent_failed)
+            return CatalogAnswer(
+                items,
+                status,
+                gateway.waiting,
+                agent_failed,
+                capped=len(gateway.rows) >= CATALOG_READ_LIMIT,
+                usd_vnd=rate,
+            )
     finally:
         if broker is not None:
             await broker.aclose()
