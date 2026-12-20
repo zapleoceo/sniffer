@@ -145,11 +145,12 @@ async def test_failed_sign_in_keeps_the_flow_for_a_retry() -> None:
     with pytest.raises(reauth.ReauthError) as failure:
         await reauth.verify(flow_id, code="00000")
 
-    assert "PHONE_CODE_INVALID" in str(failure.value)
+    assert "Проверьте код или пароль" in str(failure.value)
+    assert "PHONE_CODE_INVALID" not in str(failure.value)
     assert flow_id in reauth._flows, "код можно ввести заново, не начиная сначала"
 
 
-async def test_telegram_error_text_is_truncated() -> None:
+async def test_telegram_error_text_is_not_exposed() -> None:
     """Внутренняя кухня Telethon владельцу не нужна, а в HTML — тем более."""
     client = FakeClient()
     flow_id = _flow(client)
@@ -162,7 +163,8 @@ async def test_telegram_error_text_is_truncated() -> None:
     with pytest.raises(reauth.ReauthError) as failure:
         await reauth.verify(flow_id, code="12345")
 
-    assert len(str(failure.value)) < reauth.MAX_ERROR_CHARS + 100
+    assert "Проверьте код или пароль" in str(failure.value)
+    assert "эээ" not in str(failure.value)
 
 
 async def test_stale_flow_is_closed_not_leaked() -> None:

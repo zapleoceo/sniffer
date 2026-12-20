@@ -33,9 +33,6 @@ log = structlog.get_logger(__name__)
 # Десять минут на ввод кода. Больше — это открытый незавершённый вход, который
 # никто не закроет.
 FLOW_TTL_S = 600
-# Текст исключения Telethon показываем обрезанным: в первых символах класс
-# ошибки и номер, дальше начинается внутренняя кухня библиотеки.
-MAX_ERROR_CHARS = 200
 
 
 class ReauthError(Exception):
@@ -115,9 +112,8 @@ async def start(phone: str) -> str:
         sent = await client.send_code_request(number)
     except Exception as exc:
         await client.disconnect()
-        # Номер в лог, текст ошибки в лог; ни кода, ни пароля здесь ещё нет.
-        log.warning("reauth.send_code_failed", phone=number, error=str(exc)[:MAX_ERROR_CHARS])
-        raise ReauthError(f"Telegram не выслал код: {str(exc)[:MAX_ERROR_CHARS]}") from exc
+        log.warning("reauth.send_code_failed", kind=type(exc).__name__)
+        raise ReauthError("Telegram не выслал код. Проверьте номер и попробуйте снова.") from None
 
     flow_id = secrets.token_urlsafe(16)
     _flows[flow_id] = Flow(client=client, phone=number, code_hash=sent.phone_code_hash)
@@ -164,8 +160,8 @@ async def _verify_step(flow_id: str, flow: Flow, *, code: str, password: str) ->
     except ReauthError:
         raise
     except Exception as exc:
-        log.warning("reauth.sign_in_failed", phone=flow.phone, error=str(exc)[:MAX_ERROR_CHARS])
-        raise ReauthError(f"Telegram отказал: {str(exc)[:MAX_ERROR_CHARS]}") from exc
+        log.warning("reauth.sign_in_failed", kind=type(exc).__name__)
+        raise ReauthError("Telegram отклонил вход. Проверьте код или пароль.") from None
 
     # Строка сессии живёт в локальной переменной до шифрования и наружу не
     # возвращается ни при каком исходе.
@@ -173,7 +169,7 @@ async def _verify_step(flow_id: str, flow: Flow, *, code: str, password: str) ->
     await flow.client.disconnect()
     _flows.pop(flow_id, None)
     await data.save_session(flow.phone, session_string)
-    log.info("reauth.session_saved", phone=flow.phone)
+    log.info("reauth.session_saved")
     return flow.phone
 
 
