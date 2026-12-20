@@ -13,6 +13,7 @@ class ToolSpec:
     description: str
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+    strict: bool = True
 
     def wire(self) -> dict[str, Any]:
         return {
@@ -21,7 +22,7 @@ class ToolSpec:
                 "name": self.name,
                 "description": self.description,
                 "parameters": deepcopy(self.input_schema),
-                "strict": True,
+                "strict": self.strict,
             },
         }
 
