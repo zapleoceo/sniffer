@@ -26,7 +26,7 @@ from sniffer.catalog_mcp.address import MOUNT, OWNER_PATH, PERSONAL_PATH, PUBLIC
 from sniffer.catalog_mcp.server import make_server
 from sniffer.catalog_mcp.watch_tools import bearer_token
 from sniffer.config import get_settings
-from sniffer.dashboard import auth, data, inventory, owner_mcp, reauth, views
+from sniffer.dashboard import auth, data, inventory, legacy_redirect, owner_mcp, reauth, views
 from sniffer.dashboard.html import error_page, esc, login_page
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.catalog_watches import CatalogWatchRepository
@@ -192,7 +192,9 @@ def create_app() -> FastAPI:
                 return _json(
                     401, {"error": "Invalid personal MCP key."}, {"WWW-Authenticate": "Bearer"}
                 )
-        response = await call_next(request)
+        response = legacy_redirect.response(request, get_settings().dashboard_vera_console_url)
+        if response is None:
+            response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         return response
