@@ -120,8 +120,8 @@ def test_a_normal_price_still_reads() -> None:
 
 
 def test_the_ceiling_is_where_the_column_ends() -> None:
-    """Потолок правдоподобия и потолок колонки — одна и та же граница."""
-    assert MAX_PLAUSIBLE_VND == 10_000_000_000
+    """Потолок правдоподобия закреплён и вмещается в колонку `NUMERIC(14,2)`."""
+    assert MAX_PLAUSIBLE_VND == 100_000_000_000
     assert price_hint(f"Цена: {MAX_PLAUSIBLE_VND} VND")[1] == MAX_PLAUSIBLE_VND
     assert price_hint(f"Цена: {MAX_PLAUSIBLE_VND + 1} VND") == ("", None)
 

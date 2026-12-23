@@ -11,9 +11,10 @@ from typing import NamedTuple
 
 from sniffer.domain.price_vocab import UNIT_FACTORS
 
-# 10 млрд донгов — около 380 тысяч долларов. Дороже в Нячанге не продают ни
-# байков, ни квартир; потолок закреплён тестом после падения воронки 01.09.2026.
-MAX_PLAUSIBLE_VND = 10_000_000_000
+# 100 млрд донгов — около 3,8 млн долларов. Прежние 10 млрд теряли живые дома («11,8 tỷ»,
+# «10,47 tỷ», 24.12.2026). Колонка `NUMERIC(14,2)` вмещает до 10^12, поэтому воронку, как
+# 01.09.2026, такая сумма не уронит; квартиру и байк режут свои границы (`price_bounds`).
+MAX_PLAUSIBLE_VND = 100_000_000_000
 
 # «15 000 ₫» — не цена байка и не аренда квартиры: это либо надбавка, либо
 # «15 тысяч», написанное неряшливо. Суточная аренда байка начинается от
@@ -30,6 +31,9 @@ MAX_DIGITS = 18
 # Левая граница обязательна: без неё серия из шести тысяч цифр пробовалась с
 # каждой позиции и разбор занимал четверть секунды (замер Opus 03.10.2026).
 _COMPACT_RE = re.compile(r"(?<!\d)(\d{1,18})\s*(tr|triệu|trieu)(\d{1,3})(?!\d)", re.IGNORECASE)
+# «2,699 tỷ», «10,473 tỷ» — дробь, а не тысячи миллиардов: такой цены не бывает. У «triệu»
+# не так: «2.500 triệu» — это 2,5 миллиарда.
+_BILLIONS_RE = re.compile(r"\d{1,3}[.,]\d{3}")
 _GROUPED_RE = re.compile(r"\d{1,3}(?:[ .,]\s?\d{3})+")
 # После хвоста без единицы сумма кончается: конец строки, знак препинания, валюта.
 # «15 млн 500 метров», «25 млн 100 км», «21 млн 200 cc» — это не 15,5 млн, а слово
@@ -67,6 +71,12 @@ def number(raw: str) -> float:
     return float(raw.replace(",", "."))
 
 
+def _read(raw: str, unit: str | None) -> float:
+    if factor(unit) == 10**9 and _BILLIONS_RE.fullmatch(raw):
+        return float(raw.replace(",", "."))
+    return number(raw)
+
+
 def currency_code(written: str | None) -> str | None:
     """``VND``, ``USD``, ``OTHER`` (рубли, евро: пересчитать нечем) или ``None``."""
     if not written:
@@ -82,7 +92,7 @@ def _tail(match: re.Match[str]) -> float:
 
     Вьетнамцы и русские пишут крупную сумму двумя частями. Хвост без единицы —
     это следующий разряд, и только круглый трёхзначный («500», «300»): «15 млн 2
-    комнаты» — не 15,002. Хвост с единицей обязан быть мельче главной: «15 млн 500 м
+    комнаты» — не 15,002. У миллиардов годится любой: «3 tỷ 999» — это 3,999. Хвост с единицей обязан быть мельче главной: «15 млн 500 м
     от моря» — метры, а не 515 миллионов.
     """
     raw = match.group("tail")
@@ -94,7 +104,7 @@ def _tail(match: re.Match[str]) -> float:
     elif (
         main in (10**6, 10**9)
         and len(raw) == 3
-        and int(raw) % 50 == 0
+        and (main == 10**9 or int(raw) % 50 == 0)
         and _ENDS_THE_SUM_RE.match(match.string, match.end("tail"))
     ):
         small = main // 1000
@@ -141,13 +151,14 @@ def numbers(match: re.Match[str]) -> Figure | None:
     """Число суммы, верх вилки и границы записи в строке; ``None`` — не число цены."""
     if any(len(match.group(name) or "") > MAX_DIGITS for name in ("lo", "hi")):
         return None
-    low = number(match.group("lo"))
+    unit = match.group("unit")
+    low = _read(match.group("lo"), unit)
     tail = _tail(match) if not match.group("hi") else 0.0
     # Хвост, который не стал частью суммы («15 млн 2 комнаты»), в записи не показываем.
     end = match.end() if tail or match.group("tail") is None else match.end("unit")
     if not match.group("hi"):
         return Figure(low + tail, None, match.start(), end)
-    high = number(match.group("hi"))
+    high = _read(match.group("hi"), unit)
     if _is_index(match, low, high):
         return Figure(high, None, match.start("hi"), end)
     return Figure(low, high, match.start(), end)

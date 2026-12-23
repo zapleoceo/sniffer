@@ -56,6 +56,7 @@ from sniffer.domain.price_vocab import (
     LABEL_FIELD_RE,
     LABEL_LEAD_RE,
     LABEL_RE,
+    LIST_PRICE_RE,
     MONEY,
     NEUTRAL_AFTER_RE,
     OTHER_AFTER_RE,
@@ -142,6 +143,8 @@ def _period(segment: str, post: str) -> str | None:
 def _source(lead: str, segment: str, *, carried: bool) -> str:
     bare = not segment.strip(" :—–-")
     if LABEL_RE.search(segment):
+        if LIST_PRICE_RE.search(segment):
+            return "weak"
         field = LABEL_LEAD_RE.match(segment) or LABEL_FIELD_RE.search(segment)
         return "label" if field else "inline"
     if bare and carried:

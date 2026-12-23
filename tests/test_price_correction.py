@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -11,9 +12,10 @@ from typing import Any
 import pytest
 
 import sniffer.worker.price_roles as command
+from sniffer.domain import price_roles as roles
 from sniffer.domain.listing_patch import ListingWithText
 from sniffer.domain.records import Listing
-from sniffer.pipeline.correct_price import Correction, correct_price
+from sniffer.pipeline.correct_price import Correction, approval, correct_price
 from tests.test_price_roles import CBR300
 
 NOW = datetime(2026, 12, 24, 9, tzinfo=UTC)
@@ -69,65 +71,134 @@ def test_a_price_the_text_does_not_disprove_is_left_alone(price: int | None, tex
     assert correct_price(card(price), text) is None
 
 
-def run(report: command.Report, rows: list[ListingWithText]) -> list[int | None]:
-    written: list[int | None] = []
+class Base:
+    """Карточки в памяти: чтение как у репозитория, запись меняет строку."""
 
-    async def page(after_id: int) -> list[ListingWithText]:
-        return [row for row in rows if (row.listing.id or 0) > after_id][:2]
+    def __init__(self) -> None:
+        self.items = {
+            1: ListingWithText(card(23_500_000, number=1), CBR300),
+            2: ListingWithText(card(23_500_000, number=2, hours=1), CBR300),
+            3: ListingWithText(card(59_000_000, number=3), CBR300),
+            4: ListingWithText(card(23_500_000, number=4), None),
+            5: ListingWithText(card(23_500_000, number=5), CBR300),
+        }
+        self.written: list[int] = []
 
-    async def write(listing: Listing, correction: Correction) -> bool:
-        written.append(listing.id)
+    async def page(self, after_id: int) -> list[ListingWithText]:
+        return [item for number, item in self.items.items() if number > after_id][:2]
+
+    async def one(self, listing_id: int) -> ListingWithText | None:
+        return self.items.get(listing_id)
+
+    async def write(self, item: ListingWithText, correction: Correction) -> bool:
+        assert item.listing.id is not None
+        self.written.append(item.listing.id)
+        fixed = correction.patch.applied_to(item.listing)
+        self.items[item.listing.id] = ListingWithText(fixed, item.text)
         return True
 
-    asyncio.run(command.run(report, now=NOW, page=page, write=write))
-    return written
+    def dry_run(self) -> command.Report:
+        report = command.Report()
+        asyncio.run(command.dry_run(report, now=NOW, page=self.page))
+        return report
+
+    def apply(self, *approved: str) -> dict[int, str]:
+        report = command.Report(mode="apply")
+        asyncio.run(command.apply(report, approved, now=NOW, one=self.one, write=self.write))
+        return {row["listing_id"]: row["status"] for row in report.rows}
+
+    def approvals(self) -> dict[int, str]:
+        return {row["listing_id"]: row["approve"] for row in self.dry_run().rows}
 
 
-def rows() -> list[ListingWithText]:
-    return [
-        ListingWithText(card(23_500_000, number=1), CBR300),
-        ListingWithText(card(23_500_000, number=2, hours=1), CBR300),
-        ListingWithText(card(59_000_000, number=3), CBR300),
-        ListingWithText(card(23_500_000, number=4), None),
-    ]
-
-
-def test_the_default_run_writes_nothing_and_reports() -> None:
-    report = command.Report()
-    assert run(report, rows()) == []
-    body = json.loads(report.render())
-    assert body["mode"] == "dry-run"
-    assert body["counts"] == {
-        "checked": 4,
-        "no_text": 1,
-        "to_correct": 1,
-        "to_price": 1,
-        "too_fresh": 1,
+def test_the_dry_run_prints_every_change_and_writes_nothing() -> None:
+    base = Base()
+    head, *rows = [json.loads(line) for line in base.dry_run().render().splitlines()]
+    assert base.written == []
+    assert head == {
+        "mode": "dry-run",
+        "counts": {"checked": 5, "no_text": 1, "to_correct": 2, "too_fresh": 1},
     }
-    (sample,) = body["samples"]
-    assert (sample["listing_id"], sample["role"]) == (1, "spend")
-    assert (sample["before"], sample["after"]) == ("23500000", "59000000")
+    assert [(row["listing_id"], row["status"]) for row in rows] == [
+        (1, "to_correct"),
+        (2, "too_fresh"),
+        (5, "to_correct"),
+    ]
+    assert (rows[0]["before"], rows[0]["after"]) == ("23500000", "59000000")
+    assert rows[0]["reason"] == "потрачено на ремонт и обслуживание"
 
 
-def test_apply_writes_only_old_disproved_cards() -> None:
-    report = command.Report(apply=True)
-    assert run(report, rows()) == [1]
-    assert report.counts["written"] == 1
+def test_only_the_named_cards_are_written_and_a_repeat_changes_nothing() -> None:
+    base = Base()
+    approved = base.approvals()
+    assert base.apply(approved[1]) == {1: "written"}
+    assert base.written == [1], "карточку 5 никто не называл"
+    assert base.apply(approved[1]) == {1: "nothing_to_correct"}
+    assert base.written == [1]
 
 
-def test_writing_needs_the_explicit_flag() -> None:
-    assert command.parse([]).apply is False
-    assert command.parse(["--apply"]).apply is True
-    for bad in (["--app"], ["--samples", "1001"]):
-        with pytest.raises(SystemExit) as stop:
-            command.main(bad)
-        assert stop.value.code == command.EXIT_USAGE
+def test_a_card_changed_since_the_dry_run_is_skipped_and_reported() -> None:
+    base = Base()
+    approved = base.approvals()
+    base.items[1] = ListingWithText(base.items[1].listing, f"{CBR300}\nторг")
+    priced = replace(base.items[5].listing, attributes={"price_up_to": 59_000_000})
+    base.items[5] = ListingWithText(priced, CBR300)
+    assert base.apply(approved[1], approved[5]) == {1: "changed", 5: "changed"}
+    assert base.written == []
+
+
+def test_fresh_and_missing_cards_are_reported_not_written() -> None:
+    base = Base()
+    fresh = base.approvals()[2]
+    missing = "99:" + "a" * 12
+    assert base.apply(fresh, missing) == {2: "too_fresh", 99: "not_found"}
+    assert base.written == []
+
+
+def test_the_approval_covers_the_price_and_the_text() -> None:
+    stored = card(23_500_000)
+    correction = correct_price(stored, CBR300)
+    assert correction is not None
+    same = approval(stored, CBR300, correction)
+    assert same == approval(card(23_500_000), CBR300, correction)
+    assert same != approval(card(24_000_000), CBR300, correction)
+    assert same != approval(stored, CBR300 + " ", correction)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--apply"],
+        ["--apply", "--ids", ""],
+        ["--apply", "--ids", "1"],
+        ["--apply", "--ids", "1:aaaaaaaaaaaa,1:bbbbbbbbbbbb"],
+        ["--ids", "1:aaaaaaaaaaaa"],
+        ["--app", "--ids", "1:aaaaaaaaaaaa"],
+    ],
+)
+def test_nothing_runs_without_an_explicit_list(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("команда не должна была начаться")
+
+    monkeypatch.setattr(command, "apply", forbidden)
+    monkeypatch.setattr(command, "dry_run", forbidden)
+    with pytest.raises(SystemExit) as stop:
+        command.main(argv)
+    assert stop.value.code == command.EXIT_USAGE
+
+
+def test_every_role_has_a_reason() -> None:
+    names = {value for name, value in vars(roles).items() if name.isupper() and name[0] != "_"}
+    assert {value for value in names if isinstance(value, str)} == set(command.REASONS)
 
 
 class Boom(Exception):
     pass
 
 
+@pytest.mark.parametrize("step", ["dry_run", "apply"])
 @pytest.mark.parametrize(
     ("err", "code"),
     [
@@ -138,10 +209,11 @@ class Boom(Exception):
     ],
 )
 def test_an_unknown_failure_is_a_documented_code(
-    monkeypatch: pytest.MonkeyPatch, err: BaseException, code: int
+    monkeypatch: pytest.MonkeyPatch, step: str, err: BaseException, code: int
 ) -> None:
     async def broken(*args: object, **kwargs: object) -> None:
         raise err
 
-    monkeypatch.setattr(command, "run", broken)
-    assert command.main([]) == code
+    monkeypatch.setattr(command, step, broken)
+    argv = [] if step == "dry_run" else ["--apply", "--ids", "1:" + "a" * 12]
+    assert command.main(argv) == code

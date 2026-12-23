@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sniffer.db import models
+from sniffer.db.models import catalog_watch_delivered
+from sniffer.db.repositories.catalog_watches import CatalogWatchRepository, DueWatch
 from sniffer.db.repositories.listings import ListingRepository
 from sniffer.db.repositories.price_correction import PriceCorrectionRepository
 from sniffer.db.repositories.raw_messages import RawMessageRepository
+from sniffer.domain.catalog_watches import WatchFilters
+from sniffer.domain.passport import Category, Intent, Passport
 from sniffer.domain.records import Listing, MatchFilter
+from sniffer.matching.rules import worth_sending
 from sniffer.pipeline.correct_price import correct_price
 from tests.test_price_roles import CBR300
 from tests.test_primary_sources_db import chats, raw
@@ -68,24 +74,33 @@ async def test_a_correction_keeps_the_text_and_history_and_sends_nothing(
         text("INSERT INTO catalog_watch_credentials (tg_chat_id, token_hash) VALUES (7, :hash)"),
         {"hash": "a" * 64},
     )
-    await db_session.execute(
-        text("INSERT INTO catalog_watches (tg_chat_id, filters) VALUES (7, '{}')")
-    )
     await db_session.commit()
     repo = PriceCorrectionRepository(db_session)
-    (item,) = await repo.page("telegram_archive", after_id=0, limit=10)
-    assert item.text is not None
+    item = await repo.one("telegram_archive", stored.id or 0)
+    assert item is not None and item.text is not None
     correction = correct_price(item.listing, item.text)
     assert correction is not None
+    watch = DueWatch(
+        id=1,
+        tg_chat_id=7,
+        filters=WatchFilters.model_validate(
+            {"category": "motorbike", "min_price_vnd": 50_000_000, "max_price_vnd": 100_000_000}
+        ),
+        created_at=NOW - timedelta(days=30),
+        after_id=0,
+    )
 
-    assert await repo.correct(item.listing, correction.patch, correction.role)
+    # Текст сменился после расчёта — ни правки, ни события.
+    stale = replace(item, text=f"{item.text} торг")
+    assert not await repo.correct(stale, correction.patch, correction.role)
+    assert await repo.correct(item, correction.patch, correction.role)
     # Второй раз по устаревшей строке — не запись и не второе событие.
-    assert not await repo.correct(item.listing, correction.patch, correction.role)
+    assert not await repo.correct(item, correction.patch, correction.role)
     await db_session.commit()
 
-    (after,) = await repo.page("telegram_archive", after_id=0, limit=10)
-    assert after.text == item.text
-    assert after.listing.id == stored.id and after.listing.posted_at == item.listing.posted_at
+    after = await repo.one("telegram_archive", stored.id or 0)
+    assert after is not None and after.text == item.text
+    assert after.listing.posted_at == item.listing.posted_at
     assert after.listing.price_amount == Decimal(59_000_000)
     assert after.listing.attributes == {"brand": "honda"}
     (event,) = (await db_session.scalars(select(models.ListingCleanupEvent))).all()
@@ -93,8 +108,19 @@ async def test_a_correction_keeps_the_text_and_history_and_sends_nothing(
     assert Decimal(event.before["price_amount"]) == 23_500_000
     assert event.before["attributes"] == {"price_up_to": 59_000_000}
     assert event.before["role"] == "spend"
-    delivered = await db_session.execute(
-        text("SELECT tg_chat_id, canonical_url FROM catalog_watch_delivered")
-    )
-    assert [tuple(row) for row in delivered] == [(7, "https://t.me/a_group/1")]
+
+    # Чужой монитор: новой карточка не считается, а квитанции доставки никто не писал.
+    watches = CatalogWatchRepository(db_session)
+    assert await watches.next_listing(watch, cities=["nha_trang"], models=[]) is None
+    receipts = await db_session.scalar(select(func.count()).select_from(catalog_watch_delivered))
+    assert receipts == 0
     assert await db_session.scalar(select(func.count()).select_from(models.Outbox)) == 0
+    wanted = Passport(intent=Intent.BUY, category=Category.MOTORBIKE, city="nha_trang")
+    assert not worth_sending(after.listing, wanted, now=NOW)
+
+    # Без отметки монитор её отправил бы: молчит именно отметка, а не другой фильтр.
+    await db_session.execute(
+        update(models.ListingCleanupEvent).values(created_at=NOW - timedelta(days=9))
+    )
+    found = await watches.next_listing(watch, cities=["nha_trang"], models=[])
+    assert found is not None and found.id == stored.id

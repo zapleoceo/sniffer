@@ -121,3 +121,63 @@ def test_the_identity_of_a_post_still_ignores_every_amount() -> None:
     """Репост с другой суммой расхода — то же объявление, как и до ролей."""
     text = "Honda Vision, вложено в ремонт {} млн, цена {} млн"
     assert identity_text(text.format(5, 18)) == identity_text(text.format(6, 17))
+
+
+# Живые объявления, сокращены и без контактов: цену парсер терял или брал не ту.
+SALES: list[tuple[str, str, int]] = [
+    (  # 899825: прайс застройщика уступает цене, вынесенной отдельно
+        "apartment",
+        "💰 29 320 000 ₫ + 1 850 000 000 ₫ + 1 970 000 000 ₫ = 3 849 320 000 ₫\n"
+        "Bán căn hộ studio 29,12m²\n💰 1,85 tỷ\n\n💰 Giá bán:\n\n* Giá niêm yết: 1,97 tỷ\n"
+        "* Phương án vay: 2,17 tỷ\n* Thanh toán theo tiến độ: 1,97 tỷ\n* Thanh toán sớm: 1,85 tỷ",
+        1_850_000_000,
+    ),
+    (  # 773642: «2,699 tỷ» — дробь
+        "apartment",
+        "💰 38 200 000 ₫ + 2 699 000 000 000 ₫ = 2 699 038 200 000 ₫\n"
+        "Studio 38m² view rừng chỉ 2,699 tỷ\n💰 2,699 tỷ\n\n"
+        "- Diện tích thông thuỷ 38,23m²\n- Giá 2,699 tỷ, tổng tiền thấp trong dự án",
+        2_699_000_000,
+    ),
+    (  # 811986: дом дороже прежнего потолка в 10 млрд, рядом старая цена и размер скидки
+        "house",
+        "💰 197 200 000 ₫ + 11 800 000 000 ₫ + 12 800 000 000 ₫ = 24 797 200 000 ₫\n"
+        "Biệt thự 197m² đất\n💰 11,8 tỷ\n\n"
+        "Chủ nhà vừa giảm giá từ 12,8 tỷ xuống còn 11,8 tỷ (giảm 1 TỶ đồng) để giao dịch nhanh.",
+        11_800_000_000,
+    ),
+    (  # 834974: точная цена с меткой главнее округлённой
+        "house",
+        "💰 55 200 000 ₫ + 10 470 000 000 ₫ + 10 473 526 786 ₫ = 20 998 726 786 ₫\n"
+        "Shophouse đất 55m² sàn 197m² 10,47 tỷ\n💰 10,473 tỷ\n\n"
+        "- Giá 10.473.526.786đ (chưa VAT + KPBT), khoảng 190,4 triệu/m² đất, "
+        "khoảng 53,2 triệu/m² sàn\n- Nhóm giá mềm (17 căn, từ 9,77 đến 15,51 tỷ)",
+        10_473_526_786,
+    ),
+    (  # 781623: в заголовке 23 млн, но продавец ниже назвал сегодняшнюю цену
+        "motorbike",
+        "Vinfast Feliz Lite 2026, 13 тыс. км, 23 млн VND\n\nПробег 13к\n\nСегодня цена 20ml",
+        20_000_000,
+    ),
+]
+
+
+@pytest.mark.parametrize(("category", "text", "price"), SALES)
+def test_a_live_sale_reads_its_exact_price(category: str, text: str, price: int) -> None:
+    found = parse_price(text, category=category, deal_type="sell")
+    assert found is not None and found.amount == price
+
+
+def test_a_list_price_alone_is_still_the_price() -> None:
+    found = parse_price("Căn hộ, giá niêm yết: 1,97 tỷ", category="apartment", deal_type="sell")
+    assert found is not None and found.amount == 1_970_000_000
+
+
+def test_only_billions_read_three_digits_as_a_fraction() -> None:
+    found = parse_price("Căn hộ, giá: 2.500 triệu", category="apartment", deal_type="sell")
+    assert found is not None and found.amount == 2_500_000_000
+
+
+def test_a_billion_tail_need_not_be_round() -> None:
+    found = parse_price("Nhà phố, giá bán 3 tỷ 999", category="house", deal_type="sell")
+    assert found is not None and found.amount == 3_999_000_000

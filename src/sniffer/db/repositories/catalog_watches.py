@@ -12,9 +12,15 @@ from typing import Any
 from pydantic import BaseModel
 from sqlalchemy import Select, select, text
 
-from sniffer.db.models import Listing, catalog_watch_credentials, catalog_watch_delivered
+from sniffer.db.models import (
+    Listing,
+    ListingCleanupEvent,
+    catalog_watch_credentials,
+    catalog_watch_delivered,
+)
 from sniffer.db.repositories.base import Repository
 from sniffer.db.repositories.listing_filters import apply_filters
+from sniffer.db.repositories.price_correction import ACTION as PRICE_CORRECTED
 from sniffer.db.repositories.public_catalog import _card, _public_rows
 from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.public_catalog import PublicListing
@@ -172,9 +178,19 @@ class CatalogWatchRepository(Repository):
             .correlate(Listing)
             .exists()
         )
+        # An old card whose stored price was corrected later is not news, even if it now fits.
+        # A repost after the correction moves `posted_at` past the mark and counts again.
+        corrected = (
+            select(ListingCleanupEvent.id)
+            .where(ListingCleanupEvent.listing_id == Listing.id)
+            .where(ListingCleanupEvent.action == PRICE_CORRECTED)
+            .where(ListingCleanupEvent.created_at >= Listing.posted_at)
+            .correlate(Listing)
+            .exists()
+        )
         query = apply_filters(_public_rows(cities), watch.filters, models)
         query = query.where(
-            Listing.id > watch.after_id, Listing.posted_at >= watch.created_at, ~seen
+            Listing.id > watch.after_id, Listing.posted_at >= watch.created_at, ~seen, ~corrected
         )
         result = await self._session.execute(query.order_by(Listing.id.asc()).limit(1))
         row = result.one_or_none()

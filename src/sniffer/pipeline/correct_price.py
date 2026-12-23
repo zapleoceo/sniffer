@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 
 from sniffer.domain.listing_patch import ListingPatch
@@ -71,3 +73,25 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
     }
     outcome = TO_UNKNOWN if new.amount is None else TO_PRICE
     return Correction(ListingPatch(columns, new.attributes, (outcome,), stale), role)
+
+
+def approval(listing: Listing, text: str, correction: Correction) -> str:
+    """`<id>:<отпечаток>` — то, что человек одобряет: именно эта правка этой карточки.
+
+    В отпечатке всё, от чего правка зависит: лежащая цена, исходный текст и новое значение.
+    Изменилось что-то одно — одобрение недействительно.
+    """
+    held = {k: listing.attributes[k] for k in sorted(PRICE_ATTRIBUTES & set(listing.attributes))}
+    parts = [
+        listing.id,
+        str(listing.price_amount),
+        listing.price_currency,
+        listing.price_period,
+        held,
+        text,
+        correction.role,
+        dict(correction.patch.columns),
+        dict(correction.patch.attributes),
+    ]
+    raw = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
+    return f"{listing.id}:{hashlib.sha256(raw.encode()).hexdigest()[:12]}"
