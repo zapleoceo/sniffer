@@ -2,22 +2,43 @@
 
 Всё идёт одной транзакцией вызывающего: нет снимка — нет и правки. Снимок — ещё и
 служебная отметка: по ней мониторы не считают исправленную старую карточку новой
-(`catalog_watches.next_listing`). Квитанции доставки правка не трогает.
+(`catalog_watches.next_listing`). Отметка помнит, какую ПУБЛИКАЦИЮ правили
+(`POSTED_AT`), и глушит только её: перевыложенное объявление — уже новость. Квитанции
+доставки правка не трогает.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import ColumnElement, func, select, text
 
 from sniffer.db import models
 from sniffer.db.mappers import to_listing
 from sniffer.db.repositories.listing_enrichment import ListingEnrichmentRepository
 from sniffer.domain.listing_dedup import PRICE_ATTRIBUTES
 from sniffer.domain.listing_patch import ListingPatch, ListingWithText
+from sniffer.domain.records import Listing
 
 ACTION = "price_role"
+POSTED_AT = "corrected_posted_at"  # ключ снимка: `posted_at` исправленной публикации
+
+
+def _same_old_post(row: Listing, min_age: timedelta) -> list[ColumnElement[bool]]:
+    """Условия UPDATE: та же действующая публикация, и ей не меньше `min_age`.
+
+    Общий сторож догона их не смотрит: верность патча от них не зависит. Здесь зависит
+    отметка: перепост меняет `posted_at` при том же тексте и цене, и правка по прежнему
+    чтению заглушила бы свежее объявление. Возраст считают часы базы в момент записи.
+    """
+    table = models.Listing
+    return [
+        table.source == row.source,
+        table.is_active.is_(True),
+        table.posted_at == row.posted_at,
+        table.posted_at < func.now() - min_age,
+    ]
 
 
 class PriceCorrectionRepository(ListingEnrichmentRepository):
@@ -37,8 +58,10 @@ class PriceCorrectionRepository(ListingEnrichmentRepository):
         ).one_or_none()
         return ListingWithText(to_listing(row[0]), row[1]) if row is not None else None
 
-    async def correct(self, item: ListingWithText, patch: ListingPatch, role: str) -> bool:
-        """Поправить цену. `False` — карточка или текст успели измениться, записи нет."""
+    async def correct(
+        self, item: ListingWithText, patch: ListingPatch, role: str, *, min_age: timedelta
+    ) -> bool:
+        """Поправить цену. `False` — карточку правили, перевыложили или погасили, записи нет."""
         row = item.listing
         # Карточку сторожит сравнение в UPDATE, а текст — чужая таблица: держим его строку
         # до конца транзакции, иначе он сменился бы между сверкой и записью.
@@ -46,7 +69,9 @@ class PriceCorrectionRepository(ListingEnrichmentRepository):
             text("SELECT text FROM raw_messages WHERE id = :id FOR SHARE"),
             {"id": row.raw_message_id},
         )
-        if current is None or current != item.text or not await self.apply(row, patch):
+        if current is None or current != item.text:
+            return False
+        if not await self.apply(row, patch, *_same_old_post(row, min_age)):
             return False
         before = {
             "price_amount": str(row.price_amount),
@@ -54,6 +79,7 @@ class PriceCorrectionRepository(ListingEnrichmentRepository):
             "price_period": row.price_period,
             "attributes": {k: v for k, v in row.attributes.items() if k in PRICE_ATTRIBUTES},
             "role": role,
+            POSTED_AT: row.posted_at.isoformat(),
         }
         await self._session.execute(
             text(

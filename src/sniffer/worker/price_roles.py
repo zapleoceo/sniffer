@@ -8,8 +8,9 @@
 (`pipeline/correct_price.py`), — было, станет, причина и строка `approve`.
 
 **Пишется только названное.** `--apply` требует `--ids` — строки `approve` из сухого
-прогона, просмотренные человеком. В строке отпечаток правки: сменились цена, текст или
-сам вывод — карточка пропускается и видна в отчёте (`changed`). Повтор пишет ноль строк.
+прогона, просмотренные человеком. В строке отпечаток правки: сменились цена, текст,
+время публикации или сам вывод — карточка пропускается и видна в отчёте (`changed`). То же
+сверяет сама запись: перепост между чтением и UPDATE правку отменяет. Повтор пишет ноль строк.
 
 **Старые карточки никому не уходят.** `id` и `posted_at` не меняются. Карточки моложе
 срока слежения пропускаются (`too_fresh`): подписка бота могла их ещё не просмотреть, а
@@ -105,7 +106,7 @@ async def _one(listing_id: int) -> ListingWithText | None:
 async def _write(item: ListingWithText, correction: Correction) -> bool:
     async with session_scope() as session:
         done = await PriceCorrectionRepository(session).correct(
-            item, correction.patch, correction.role
+            item, correction.patch, correction.role, min_age=MONITOR_MAX_AGE
         )
         await session.commit()
     return done

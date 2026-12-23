@@ -57,7 +57,9 @@ from sniffer.domain.price_vocab import (
     LABEL_LEAD_RE,
     LABEL_RE,
     LIST_PRICE_RE,
+    MILEAGE_END_RE,
     MONEY,
+    MONEY_ONLY_UNIT,
     NEUTRAL_AFTER_RE,
     OTHER_AFTER_RE,
     OTHER_BEFORE_RE,
@@ -172,7 +174,7 @@ def _around(line: str, match: re.Match[str], end: int, *, carried: bool) -> _Aro
     )
 
 
-def _names_a_fee(segment: str) -> bool:
+def _names_a_fee(segment: str, unit: str | None) -> bool:
     """Слово вплотную перед суммой называет сбор («Залог: 10 млн»), а не свойство предмета.
 
     Слова до суммы смотрим лишь после последней метки цены: в строке без знаков
@@ -182,15 +184,17 @@ def _names_a_fee(segment: str) -> bool:
     """
     label = LABEL_RE.search(segment)
     nearby = segment[label.start() :] if label else segment[-80:]
+    if unit == MONEY_ONLY_UNIT:
+        nearby = MILEAGE_END_RE.sub("", nearby)
     named = OTHER_BEFORE_RE.search(nearby)
     return named is not None and FEATURE_BEFORE_RE.search(nearby[: named.start()]) is None
 
 
-def _rejected(ctx: _Around, code: str | None) -> bool:
+def _rejected(ctx: _Around, unit: str | None, code: str | None) -> bool:
     """Контекст говорит, что это не цена предмета: сбор, залог, надбавка, потолок запроса."""
     return (
         code == "OTHER"
-        or _names_a_fee(ctx.segment)
+        or _names_a_fee(ctx.segment, unit)
         or OTHER_AFTER_RE.match(ctx.post) is not None
         or SURCHARGE_RE.search(ctx.before) is not None
         or (UPTO_RE.search(ctx.segment) is not None and not is_reduced_to(ctx.before))
@@ -280,7 +284,7 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     unit, written = match.group("unit"), match.group("cur") or match.group("pcur")
     code = currency_code(written)
     role = _role(ctx, second=figure.start > match.start("lo"))
-    rejected = _rejected(ctx, code)
+    rejected = _rejected(ctx, unit, code)
     if (rejected and role is None) or code == "OTHER" or not _unit_ok(unit, code, ctx):
         return None
     low, high = figure.low, figure.high

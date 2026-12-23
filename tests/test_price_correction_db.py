@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from sniffer.db import models
 from sniffer.db.models import catalog_watch_delivered
@@ -17,14 +19,16 @@ from sniffer.db.repositories.listings import ListingRepository
 from sniffer.db.repositories.price_correction import PriceCorrectionRepository
 from sniffer.db.repositories.raw_messages import RawMessageRepository
 from sniffer.domain.catalog_watches import WatchFilters
+from sniffer.domain.listing_patch import ListingWithText
 from sniffer.domain.passport import Category, Intent, Passport
 from sniffer.domain.records import Listing, MatchFilter
 from sniffer.matching.rules import worth_sending
-from sniffer.pipeline.correct_price import correct_price
+from sniffer.pipeline.correct_price import Correction, correct_price
 from tests.test_price_roles import CBR300
 from tests.test_primary_sources_db import chats, raw
 
 NOW = datetime.now(UTC).replace(microsecond=0)
+DAY = timedelta(hours=24)
 
 
 async def _bike(session: AsyncSession, number: int, price: int | None) -> Listing:
@@ -94,10 +98,10 @@ async def test_a_correction_keeps_the_text_and_history_and_sends_nothing(
 
     # Текст сменился после расчёта — ни правки, ни события.
     stale = replace(item, text=f"{item.text} торг")
-    assert not await repo.correct(stale, correction.patch, correction.role)
-    assert await repo.correct(item, correction.patch, correction.role)
+    assert not await repo.correct(stale, correction.patch, correction.role, min_age=DAY)
+    assert await repo.correct(item, correction.patch, correction.role, min_age=DAY)
     # Второй раз по устаревшей строке — не запись и не второе событие.
-    assert not await repo.correct(item, correction.patch, correction.role)
+    assert not await repo.correct(item, correction.patch, correction.role, min_age=DAY)
     await db_session.commit()
 
     after = await repo.one("telegram_archive", stored.id or 0)
@@ -120,9 +124,79 @@ async def test_a_correction_keeps_the_text_and_history_and_sends_nothing(
     wanted = Passport(intent=Intent.BUY, category=Category.MOTORBIKE, city="nha_trang")
     assert not worth_sending(after.listing, wanted, now=NOW)
 
-    # Без отметки монитор её отправил бы: молчит именно отметка, а не другой фильтр.
+    # Перепост снова новость, даже если он вышел до правки, а собран после неё.
     await db_session.execute(
-        update(models.ListingCleanupEvent).values(created_at=NOW - timedelta(days=9))
+        update(models.Listing).values(posted_at=NOW - timedelta(hours=1), is_active=True)
     )
     found = await watches.next_listing(watch, cities=["nha_trang"], models=[])
     assert found is not None and found.id == stored.id
+
+
+async def _read(session: AsyncSession) -> tuple[ListingWithText, Correction]:
+    """Карточка с чужой суммой и одобренная правка: момент между чтением и записью."""
+    await chats(session)
+    stored = await _bike(session, 1, 23_500_000)
+    await session.commit()
+    item = await PriceCorrectionRepository(session).one("telegram_archive", stored.id or 0)
+    assert item is not None and item.text is not None
+    correction = correct_price(item.listing, item.text)
+    assert correction is not None
+    return item, correction
+
+
+async def _untouched(session: AsyncSession) -> None:
+    assert await session.scalar(select(models.Listing.price_amount)) == Decimal(23_500_000)
+    events = select(func.count()).select_from(models.ListingCleanupEvent)
+    assert await session.scalar(events) == 0
+
+
+async def test_a_repost_during_the_write_cancels_it_and_still_reaches_the_monitor(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    item, correction = await _read(db_session)
+    reposted = NOW - timedelta(hours=1)
+    async with AsyncSession(db_engine) as writer:
+        # Перепост уже держит строку, но ещё не зафиксирован: правка встаёт за ним.
+        await db_session.execute(update(models.Listing).values(posted_at=reposted))
+        correcting = asyncio.create_task(
+            PriceCorrectionRepository(writer).correct(
+                item, correction.patch, correction.role, min_age=DAY
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert not correcting.done()
+        await db_session.commit()
+        assert await correcting is False
+        await writer.commit()
+
+    await _untouched(db_session)
+    watch = DueWatch(
+        id=1,
+        tg_chat_id=7,
+        filters=WatchFilters.model_validate({"category": "motorbike"}),
+        created_at=NOW - timedelta(hours=2),
+        after_id=0,
+    )
+    found = await CatalogWatchRepository(db_session).next_listing(
+        watch, cities=["nha_trang"], models=[]
+    )
+    assert found is not None and (found.id, found.posted_at) == (item.listing.id, reposted)
+
+
+@pytest.mark.parametrize("changed", [{"is_active": False}, {"source": "archive"}])
+async def test_a_hidden_or_moved_card_is_not_corrected(
+    db_session: AsyncSession, changed: dict[str, Any]
+) -> None:
+    item, correction = await _read(db_session)
+    await db_session.execute(update(models.Listing).values(**changed))
+    repo = PriceCorrectionRepository(db_session)
+    assert not await repo.correct(item, correction.patch, correction.role, min_age=DAY)
+    await _untouched(db_session)
+
+
+async def test_the_write_itself_refuses_a_fresh_card(db_session: AsyncSession) -> None:
+    item, correction = await _read(db_session)
+    repo = PriceCorrectionRepository(db_session)
+    older = timedelta(hours=73)
+    assert not await repo.correct(item, correction.patch, correction.role, min_age=older)
+    await _untouched(db_session)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import UTC
 
 from sniffer.domain.listing_patch import ListingPatch
 from sniffer.domain.price_facts import PriceFact, read_amounts
@@ -78,12 +79,16 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
 def approval(listing: Listing, text: str, correction: Correction) -> str:
     """`<id>:<отпечаток>` — то, что человек одобряет: именно эта правка этой карточки.
 
-    В отпечатке всё, от чего правка зависит: лежащая цена, исходный текст и новое значение.
+    В отпечатке всё, от чего правка зависит: публикация (источник, время, действует ли),
+    лежащая цена, исходный текст и новое значение.
     Изменилось что-то одно — одобрение недействительно.
     """
     held = {k: listing.attributes[k] for k in sorted(PRICE_ATTRIBUTES & set(listing.attributes))}
     parts = [
         listing.id,
+        listing.source,
+        listing.is_active,
+        listing.posted_at.astimezone(UTC).isoformat(),
         str(listing.price_amount),
         listing.price_currency,
         listing.price_period,

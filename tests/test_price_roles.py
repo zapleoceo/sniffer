@@ -154,6 +154,12 @@ SALES: list[tuple[str, str, int]] = [
         "khoảng 53,2 triệu/m² sàn\n- Nhóm giá mềm (17 căn, từ 9,77 đến 15,51 tỷ)",
         10_473_526_786,
     ),
+    (  # 703034: лимонами считают деньги, а пробег относится к «28 тысяч»
+        "motorbike",
+        "💰 28 000 ₫ + 11 500 000 ₫ = 11 528 000 ₫\n"
+        "Продам байк Yamaha Acruzo 125 2016 год 28 тысяч пробег 11.5🍋",
+        11_500_000,
+    ),
     (  # 781623: в заголовке 23 млн, но продавец ниже назвал сегодняшнюю цену
         "motorbike",
         "Vinfast Feliz Lite 2026, 13 тыс. км, 23 млн VND\n\nПробег 13к\n\nСегодня цена 20ml",
@@ -181,3 +187,15 @@ def test_only_billions_read_three_digits_as_a_fraction() -> None:
 def test_a_billion_tail_need_not_be_round() -> None:
     found = parse_price("Nhà phố, giá bán 3 tỷ 999", category="house", deal_type="sell")
     assert found is not None and found.amount == 3_999_000_000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Honda Vision 2016 год, пробег 11.5 тыс",
+        "Honda Vision, залог 5🍋",
+        "Honda Vision, пробег 28к, депозит 5🍋",
+    ],
+)
+def test_mileage_and_a_deposit_are_still_not_a_price(text: str) -> None:
+    assert parse_price(text, category="motorbike", deal_type="sell") is None
