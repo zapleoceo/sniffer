@@ -5,7 +5,7 @@
 доказывает, что лежащая в базе сумма — расход, цена нового, взнос или слагаемое шапки
 бота, и нигде не называет её ценой. Такую карточку правим: доказанная цена, если она в
 тексте есть, иначе «неизвестно». У продажи поправимы ещё две вещи, и только на доказанную
-цену: колонка пуста (`MISSING`) или в ней сумма, за которую такое не продают
+цену, единственную в тексте: колонка пуста (`MISSING`) или в ней сумма, за которую такое не продают
 (`OUT_OF_BOUNDS`: квартира «за 8,5 млн» — это её месячная аренда). Всё остальное — в том
 числе цена, которой в тексте нет вовсе (она приехала с более свежей копии,
 `pipeline/duplicates.py`), — остаётся.
@@ -20,9 +20,9 @@ from datetime import UTC
 
 from sniffer.domain.listing_patch import ListingPatch
 from sniffer.domain.price_bounds import price_bounds
-from sniffer.domain.price_facts import PriceFact, read_amounts
+from sniffer.domain.price_facts import PriceFact, quote, read_amounts
 from sniffer.domain.price_roles import BOT_AREA, BOT_ECHO, BOT_SUM
-from sniffer.domain.prices import parse_price
+from sniffer.domain.prices import parse_price, possible_prices
 from sniffer.domain.records import Listing
 from sniffer.pipeline.enrich_price import PRICE_ATTRIBUTES
 from sniffer.pipeline.listing_price import price_columns
@@ -41,7 +41,7 @@ class Correction:
 
     patch: ListingPatch
     role: str
-    evidence: str = ""  # запись цены из текста, для глаз
+    evidence: str = ""  # запись цены и слова вокруг неё, для глаз
 
 
 def _amounts(fact: PriceFact) -> set[int]:
@@ -66,9 +66,15 @@ def wrong_role(listing: Listing, text: str) -> str | None:
     return role
 
 
-def _sale_gap(listing: Listing) -> str | None:
-    """Карточка продажи без цены или с суммой вне границ категории (месячная аренда, взнос)."""
+def _sale_gap(listing: Listing, text: str) -> str | None:
+    """Карточка продажи без цены или с суммой вне границ категории (месячная аренда, взнос).
+
+    Прежняя сумма здесь текстом не опровергнута, поэтому и новая должна быть бесспорной:
+    два дома, вилка или цена «при ранней оплате» рядом с обычной — выбор человека.
+    """
     if listing.deal_type != "sell":
+        return None
+    if len(possible_prices(text, category=listing.category, deal_type="sell")) != 1:
         return None
     if listing.price_amount is None:
         return MISSING
@@ -84,7 +90,7 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
     new = price_columns(found, listing.deal_type)
     role = wrong_role(listing, text)
     if role is None and new.amount is not None:
-        role = _sale_gap(listing)
+        role = _sale_gap(listing, text)
     if role is None:
         return None
     held = PRICE_ATTRIBUTES & set(listing.attributes)
@@ -94,7 +100,7 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
         "price_currency": new.currency,
         "price_period": new.period,
     }
-    raw = found.raw if found is not None and new.amount is not None else ""
+    raw = quote(text, found.raw) if found is not None and new.amount is not None else ""
     outcome = TO_UNKNOWN if new.amount is None else TO_PRICE
     return Correction(ListingPatch(columns, new.attributes, (outcome,), stale), role, raw)
 

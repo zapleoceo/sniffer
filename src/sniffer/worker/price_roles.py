@@ -18,7 +18,7 @@
 старше этого срока она не шлёт (`matching.worth_sending`). Мониторы MCP пропускают
 карточку по отметке в `listing_cleanup_events` — там же прежняя цена и причина.
 
-В отчёте номера, ссылки, суммы и сама запись цены (`evidence`), без текстов объявлений.
+В отчёте номера, ссылки, суммы и запись цены с парой слов вокруг (`evidence`), без контактов.
 
 Коды: 0 — сделано (или сухой прогон); 1 — сбой; 2 — аргументы; 5 — прервано.
 """
@@ -99,7 +99,7 @@ def _facts(item: ListingWithText, text: str, correction: Correction) -> dict[str
         "category": item.listing.category,
         "before": f"{before:.0f}" if before is not None else "неизвестно",
         "after": f"{after:.0f}" if after is not None else "неизвестно",
-        "evidence": correction.evidence[:80],
+        "evidence": correction.evidence[:160],
         "reason": REASONS[correction.role],
         "approve": approval(item.listing, text, correction),
     }

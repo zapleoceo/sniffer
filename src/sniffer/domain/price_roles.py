@@ -141,8 +141,8 @@ _OLD_BEFORE = _before(
     r"(?:стар|прежн|прошл|первоначальн|изначальн)\w+\s+цен\w*|цен\w\s+(?:была|раньше)|"
     r"раньше|ранее|был[аои]?|вместо|(?:сниз|сниж|упал|опуст|скин|уступ)\w*(?:\s+цен\w*)?\s+с|"
     r"(?:old|previous|original)\s+price|was|previously|originally|instead\s+of|"
-    r"(?:reduced|dropped|down|lowered)\s+from|giá\s+cũ|"
-    r"giá(?:\s+bán)?\s+ban\s+đầu|trước\s+đây|thay\s+vì|"
+    r"(?:reduced|dropped|down|lowered)\s+from|"
+    r"giá(?:\s+bán)?\s+(?:cũ|ban\s+đầu)|trước\s+đây|thay\s+vì|"
     r"(?:giảm|hạ)(?:\s+giá)?\s+từ",
     1,
 )

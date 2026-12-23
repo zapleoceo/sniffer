@@ -85,8 +85,18 @@ _LETTERS_RE = re.compile(r"[^\W\d_]")
 _NOISE_RE = re.compile(r"#\w+|<[^>]*>")
 _HASHTAG_RE = re.compile(r"#[\w-]+")
 _DIGIT_RE = re.compile(r"\d")
-_STARTS_AFTER_RE = re.compile(r"(?:^|[:—–-])\s*$")
-_ENDS_PHRASE_RE = re.compile(r"\s*(?:$|[,.;!?()|])")
+# «8.000.000, торг», «5.000.000 (возможен торг)»: торгуются только о цене.
+_BARGAIN_RE = re.compile(
+    r"\s*[,(—–-]?\s*(?:(?:возможен|уместен|небольшой|разумный|есть|без|có|slightly)\s+)?"
+    r"(?:торг[ау]?(?!\w)|thương\s+lượng|nego)",
+    re.IGNORECASE,
+)
+_FOREIGN_SIGN_RE = re.compile(r"\s*[\U000020a0-\U000020bf]")
+_CONTACT_RE = re.compile(
+    r"@\w+|(?:https?://|t\.me/)\S+"
+    r"|(?<![\d.,])(?:(?:\+\s?\d|84|0)(?:[ .()-]{0,2}\d){8,12}|[78](?:[ .()-]{0,2}\d){10})(?!\d)"
+)
+_QUOTE = 35
 _LABELED = frozenset({"label", "weak", "inline"})
 
 
@@ -97,17 +107,18 @@ class PriceFact:
     ``source`` — сила пометки: ``label`` («Цена:», «Аренда» в начале фразы),
     ``weak`` (метка и слова без двоеточия), ``inline`` (метка в середине фразы:
     «Прошёл ТО стоимостью 4,2 млн»), ``money`` (значок денег перед суммой),
-    ``text`` (сумма без пометки). ``bare`` — число без единицы и валюты, слишком
-    малое для донгов («Цена 19.500»): ``value`` хранит его как написано, а масштаб
-    выбирают границы правдоподобия.
+    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами и торг, см. `_bare_number`).
+    ``bare`` — число без единицы и валюты, слишком малое для донгов («Цена 19.500»):
+    ``value`` хранит его как написано, а масштаб выбирают границы правдоподобия.
 
     ``role`` — чья это сумма, если не предмета (`price_roles`): такая сумма ценой не
     бывает, но видна в `read_amounts`. Пустой ``raw`` у неё значит, что её отсеял бы и
     словарь сборов: отпечаток личности такие суммы из текста не вырезает.
 
     ``spare`` — вторая трактовка записи с лишней единицей: «Цена 9.000 млн» у байка — это
-    9 миллионов, а «2.500 triệu» у квартиры — 2,5 миллиарда. Берётся, лишь когда первая вышла
-    за границы категории; без категории выбирать нечем, и «21.500.000 млн» — не цена.
+    9 миллионов, а «2.500 triệu» у квартиры — 2,5 миллиарда. Берётся, лишь когда
+    буквальной цены в тексте нет (`prices.choose_price`); без категории выбирать нечем, и
+    «21.500.000 млн» — не цена.
 
     ``keyed`` — вырезать ли сумму из отпечатка личности: формы, которые разбор научился читать
     позже, не вырезаются, иначе ключ собранных объявлений сменился бы.
@@ -256,20 +267,32 @@ def _figure_ends(post: str, *, periodic: bool) -> bool:
     return periodic or WORD_AFTER_RE.match(post) is None or NEUTRAL_AFTER_RE.match(post) is not None
 
 
-def _free_side(ctx: _Around) -> bool:
-    """Сумма начинает фразу или кончает её: «8.000.000, торг», «50 кубов — 10.500.000».
+def _bargained(ctx: _Around) -> bool:
+    """С суммы начинается фраза, а за ней торг: «8.000.000, торг».
 
-    Сумма целиком в скобках поясняет слова перед ними: «Ремонт карбюратора (1.000.000)».
+    Конец фразы ничего не доказывает («Phí môi giới 100.000.000.»), а слова перед суммой
+    могут называть что угодно: комиссию, задаток, бюджет покупателя. Перечислить их нельзя,
+    поэтому сумма после слов остаётся неизвестной.
     """
-    if ctx.lead == "(" and ctx.post.lstrip().startswith(")"):
-        return False
-    starts = _STARTS_AFTER_RE.search(ctx.segment) is not None
-    return starts or _ENDS_PHRASE_RE.match(ctx.post) is not None
+    return not ctx.segment.strip() and _BARGAIN_RE.match(ctx.post) is not None
+
+
+def _spare_ok(ctx: _Around) -> bool:
+    """Запись с лишней единицей названа ценой: «Цена 9.000 млн» или строка из одной суммы.
+
+    «Бюджет 9.000 млн» и «9.000 млн тенге» — нет.
+    """
+    named = ctx.source in {"label", "money"} or ctx.alone or _bargained(ctx)
+    return (
+        named
+        and _FOREIGN_SIGN_RE.match(ctx.post) is None
+        and _figure_ends(ctx.post, periodic=ctx.period is not None)
+    )
 
 
 def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     """Число без единицы и валюты: ``price``, ``small`` (цена в сокращении),
-    ``written`` (миллионы выписаны полностью среди слов) или ``None``.
+    ``digits`` (миллионы выписаны полностью, и о них торгуются) или ``None``.
 
     Не год, не этаж, не телефон и не номер: без метки порог выше, потому что
     нечем отличить цену от «2025». «Цена 19.500» у байка и «Цена 8.5» у квартиры —
@@ -289,9 +312,7 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
         return None
     periodic = _period("", ctx.post) is not None
     if ctx.source == "text" and not (ctx.alone or periodic):
-        # Круглые миллионы, выписанные группами до последнего нуля, — это деньги и без слова
-        # «цена»; год, пробег и телефон так не пишут.
-        return "written" if is_round_millions(match.group("lo")) and _free_side(ctx) else None
+        return "digits" if is_round_millions(match.group("lo")) and _bargained(ctx) else None
     if (1_000_000 if ctx.source == "text" and not periodic else 100_000) <= amount < 2_000_000_000:
         return "price"
     if amount >= 100_000:
@@ -321,17 +342,19 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     # `round`, а не `int`: «2.05 млн» в числах с плавающей точкой — 2049999.9999999998, и
     # усечение давало 2 049 999 ₫ вместо 2 050 000 (у 3,6% десятичных записей).
     amount = round(low * factor)
-    bare, keyed, spare = False, True, None
+    bare, keyed, spare, source = False, True, None, ctx.source
     if factor == 10**6 and low >= REDUNDANT_UNIT_FROM:
         # «9.000 млн», «10.000.000 🍋»: группа нулей уже сказала то же, что единица.
-        spare = round(low * (1_000 if low < 1_000_000 else 1))
+        spare = round(low * (1_000 if low < 1_000_000 else 1)) if _spare_ok(ctx) else None
         # Буквально — триллионы: раньше запись отбрасывалась, поэтому ключ личности её не знает.
         keyed = plausible(amount, code or "VND")
     if unit is None and code is None:
         verdict = _bare_number(match, amount, ctx)
         if verdict is None:
             return None
-        bare, keyed = verdict == "small", verdict != "written"
+        bare = verdict == "small"
+        if verdict == "digits":
+            keyed, source = False, verdict
     elif unit is None and code == "VND" and amount < MIN_PLAUSIBLE_VND:
         # «Цена: 6.500 ₫» у скутера — это 6,5 миллиона: продавцы опускают тысячи.
         # Масштаб, как у числа без валюты, выбирают границы правдоподобия.
@@ -349,7 +372,7 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
         raw = ""
     up_to = round(high * factor) if high else None
     return PriceFact(
-        raw.strip(), amount, code, ctx.period, ctx.source, up_to, low, bare, role, spare, keyed
+        raw.strip(), amount, code, ctx.period, source, up_to, low, bare, role, spare, keyed
     )
 
 
@@ -415,3 +438,15 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
     roles = dict.fromkeys(areas - priced, BOT_AREA) | dict.fromkeys(disclaimed, BOT_ECHO)
     return [replace(fact, role=roles.get(fact.amount)) for fact in header]
+
+
+def quote(text: str, raw: str) -> str:
+    """Запись цены со словами вокруг неё, без контактов: по ней человек проверяет правку."""
+    for line in expand_compact(clean_text(text[:_MAX_TEXT])).splitlines():
+        at = line.find(raw)
+        if raw and at >= 0:
+            # Контакты прячем до обрезки: половина телефона на телефон уже не похожа.
+            left = _CONTACT_RE.sub("…", line[:at])[-_QUOTE:]
+            right = _CONTACT_RE.sub("…", line[at + len(raw) :])[:_QUOTE]
+            return " ".join(f"{left}{raw}{right}".split())
+    return raw

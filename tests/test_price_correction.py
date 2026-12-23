@@ -213,7 +213,7 @@ def test_a_sale_without_a_possible_price_takes_the_proven_one(
 ) -> None:
     stored = card(price, category="apartment")
     found = correct_price(stored, SOLD)
-    assert found is not None and (found.role, found.evidence) == (reason, "Giá bán: 2,43 tỷ")
+    assert found is not None and (found.role, found.evidence) == (reason, "- Giá bán: 2,43 tỷ")
     fixed = found.patch.applied_to(stored)
     assert (fixed.price_amount, fixed.price_period) == (Decimal(2_430_000_000), "once")
     assert correct_price(fixed, SOLD) is None
@@ -226,6 +226,12 @@ def test_a_sale_without_a_possible_price_takes_the_proven_one(
         (card(8_000_000, category="apartment"), "Bán căn hộ, cho thuê được 8 triệu/tháng"),
         (card(2_500_000_000, category="apartment"), SOLD),  # обе в границах: выбор человека
         (card(None, category="apartment", deal_type="rent_out"), "Сдам студию, 8 млн в месяц"),
+        # Несколько возможных цен: два дома, вилка, ранняя оплата, доллары с пересчётом.
+        (card(None, category="house"), "Nhà 1 giá: 45 tỷ\nNhà 2 giá: 40 tỷ"),
+        (card(8_000_000, category="apartment"), "Bán căn hộ, giá: 1,8–2 tỷ"),
+        (card(None, category="house"), "Giá 12,43 tỷ thanh toán sớm\nGiá có vay 14,62 tỷ"),
+        (card(None, category="apartment"), "Цена: 80 000 $\nпримерно 2,1 млрд VND"),
+        (card(None, category="apartment"), "Bán căn hộ. Phí môi giới 100.000.000."),
     ],
 )
 def test_a_sale_without_proof_and_a_rent_are_left_alone(stored: Listing, text: str) -> None:
@@ -237,7 +243,7 @@ def test_the_report_shows_an_unknown_price_the_category_and_the_words() -> None:
     base.items = {1: ListingWithText(card(None, category="apartment"), SOLD)}
     (row,) = base.dry_run().rows
     assert (row["before"], row["after"]) == ("неизвестно", "2430000000")
-    assert (row["category"], row["evidence"]) == ("apartment", "Giá bán: 2,43 tỷ")
+    assert (row["category"], row["evidence"]) == ("apartment", "- Giá bán: 2,43 tỷ")
     assert base.apply(row["approve"]) == {1: "written"}
 
 
