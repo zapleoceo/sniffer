@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,7 +50,7 @@ async def test_an_unknown_price_passes_no_price_bound(db_session: AsyncSession) 
     unknown = await _bike(db_session, 2, None)
     await db_session.commit()
 
-    async def found(**bounds: Decimal) -> set[int | None]:
+    async def found(**bounds: Any) -> set[int | None]:
         spec = MatchFilter(city="nha_trang", category="motorbike", **bounds)
         return {row.id for row in await ListingRepository(db_session).search_catalog(spec)}
 
