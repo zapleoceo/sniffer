@@ -16,7 +16,6 @@ from sniffer.db.mappers import to_listing
 from sniffer.db.repositories.listing_enrichment import ListingEnrichmentRepository
 from sniffer.domain.listing_dedup import PRICE_ATTRIBUTES
 from sniffer.domain.listing_patch import ListingPatch, ListingWithText
-from sniffer.domain.records import Listing
 
 ACTION = "price_role"
 
