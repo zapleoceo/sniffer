@@ -366,6 +366,4 @@ def _echoes(header: list[PriceFact], body: list[PriceFact]) -> list[PriceFact]:
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
-    return [
-        replace(fact, role=BOT_ECHO) if fact.amount in disclaimed else fact for fact in header
-    ]
+    return [replace(fact, role=BOT_ECHO) if fact.amount in disclaimed else fact for fact in header]
