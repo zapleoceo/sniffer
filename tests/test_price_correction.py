@@ -163,6 +163,9 @@ def test_the_approval_covers_the_price_and_the_text() -> None:
     assert same == approval(card(23_500_000), CBR300, correction)
     assert same != approval(card(24_000_000), CBR300, correction)
     assert same != approval(stored, CBR300 + " ", correction)
+    reposted = replace(stored, posted_at=stored.posted_at + timedelta(seconds=1))
+    for other in (reposted, replace(stored, source="archive"), replace(stored, is_active=False)):
+        assert same != approval(other, CBR300, correction)
 
 
 @pytest.mark.parametrize(

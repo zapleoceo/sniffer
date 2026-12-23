@@ -94,8 +94,11 @@ def page_statement(source: str, *, after_id: int, limit: int) -> Select[Any]:
     )
 
 
-def patch_statement(row: Listing, patch: ListingPatch) -> Update:
-    """UPDATE одной карточки: пишет разницу патча, если строка не изменилась."""
+def patch_statement(row: Listing, patch: ListingPatch, *also: ColumnElement[bool]) -> Update:
+    """UPDATE одной карточки: пишет разницу патча, если строка не изменилась.
+
+    `also` — условия, которых требует только этот вызывающий.
+    """
     if patch.is_empty:
         raise ValueError("пустой патч не пишется: вызывающий обязан отсеять его раньше")
     table = _table()
@@ -111,7 +114,7 @@ def patch_statement(row: Listing, patch: ListingPatch) -> Update:
         if patch.attributes:
             attributes = attributes.concat(dict(patch.attributes))
         values["attributes"] = attributes
-    return update(table).where(*unchanged_since(table, row)).values(**values)
+    return update(table).where(*unchanged_since(table, row), *also).values(**values)
 
 
 class ListingEnrichmentRepository(Repository):
@@ -121,7 +124,7 @@ class ListingEnrichmentRepository(Repository):
         rows = (await self._session.execute(statement)).all()
         return [ListingWithText(to_listing(listing), text) for listing, text in rows]
 
-    async def apply(self, row: Listing, patch: ListingPatch) -> bool:
+    async def apply(self, row: Listing, patch: ListingPatch, *also: ColumnElement[bool]) -> bool:
         """Записать патч. `True` — записано; `False` — строка успела измениться.
 
         Запись идёт в своём SAVEPOINT: если база откажет на этой карточке
@@ -130,5 +133,5 @@ class ListingEnrichmentRepository(Repository):
         вызывающий — репозиторий исключение не глотает.
         """
         async with self._session.begin_nested():
-            result = await self._session.execute(patch_statement(row, patch))
+            result = await self._session.execute(patch_statement(row, patch, *also))
         return int(getattr(result, "rowcount", 0) or 0) == 1
