@@ -108,11 +108,12 @@ class CollectionSourceRepository(Repository):
             # здесь заметен; молчаливое «без бюджета» — нет. Переводит в донги
             # вызывающий (`agent_app/collector_gateway.py`), у него есть курс.
             raise ValueError("archive_budget_must_be_vnd")
+        # Неизвестная цена границу не проходит, как и в отборе каталога (`listings._filtered`).
         if currency == "VND" and isinstance(budget_min, int):
-            clauses.append("(l.price_amount IS NULL OR l.price_amount>=:budget_min)")
+            clauses.append("l.price_amount>=:budget_min")
             params["budget_min"] = budget_min
         if currency == "VND" and isinstance(budget_max, int):
-            clauses.append("(l.price_amount IS NULL OR l.price_amount<=:budget_max)")
+            clauses.append("l.price_amount<=:budget_max")
             params["budget_max"] = budget_max
         engine_cc = criteria.get("engine_cc")
         if isinstance(engine_cc, int):

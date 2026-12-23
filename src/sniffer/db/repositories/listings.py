@@ -507,22 +507,13 @@ def _filtered(spec: MatchFilter) -> Select[Any]:
         statement = statement.where(models.Listing.deal_type == spec.deal_type)
     if spec.since is not None:
         statement = statement.where(models.Listing.posted_at >= spec.since)
+    # Неизвестная цена границу не проходит: `NULL <= N` — не истина. Раньше такая карточка
+    # проходила («цены нет» не значит «дорого»), и под потолок попадало то, чью цену никто
+    # не доказал. То же правило у публичного каталога (`listing_filters`).
     if spec.max_price_vnd is not None:
-        # Карточку без цены не отбрасываем: минимальная карточка её ещё не
-        # извлекает, и «цены нет» не значит «дорого». Решает потом score.
-        statement = statement.where(
-            or_(
-                models.Listing.price_amount.is_(None),
-                models.Listing.price_amount <= spec.max_price_vnd,
-            )
-        )
+        statement = statement.where(models.Listing.price_amount <= spec.max_price_vnd)
     if spec.min_price_vnd is not None:
-        statement = statement.where(
-            or_(
-                models.Listing.price_amount.is_(None),
-                models.Listing.price_amount >= spec.min_price_vnd,
-            )
-        )
+        statement = statement.where(models.Listing.price_amount >= spec.min_price_vnd)
     return _with_attributes(statement, spec)
 
 

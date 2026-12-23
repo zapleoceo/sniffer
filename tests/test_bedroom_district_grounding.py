@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sniffer.bot.wording import accepted
 from sniffer.db.mappers import _legacy_housing_attributes
@@ -59,6 +60,8 @@ def test_monitor_requires_proven_bedrooms_and_northern_district() -> None:
         summary="север Нячанга",
         tg_link="https://t.me/c/1/1",
         posted_at=now,
+        price_amount=Decimal(9_000_000),
+        price_currency="VND",
     )
     assert not worth_sending(item, wanted, now=now)
     assert not worth_sending(replace(item, attributes={"bedrooms": 3}), wanted, now=now)

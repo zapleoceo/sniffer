@@ -1,4 +1,4 @@
-"""Слежение не шлёт карточку без колонки цены, если все суммы в тексте выше потолка."""
+"""Потолок назван, цена не доказана — слежение карточку не шлёт."""
 
 from __future__ import annotations
 
@@ -46,13 +46,14 @@ def test_a_daily_price_above_the_monthly_ceiling_is_not_sent() -> None:
     assert not worth_sending(_house(HON_XEN), _wish(), now=NOW)
 
 
-def test_a_text_price_within_the_ceiling_still_goes() -> None:
+def test_a_text_sum_does_not_replace_an_unknown_price() -> None:
     text = "Дом 3 спальни. Цена: 13 млн VND/месяц. Залог: 30 000 000 VND"
-    assert worth_sending(_house(text), _wish(), now=NOW)
+    assert not worth_sending(_house(text), _wish(), now=NOW)
+    assert worth_sending(_house(text, price=Decimal(13_000_000)), _wish(), now=NOW)
 
 
-def test_a_listing_without_any_price_still_goes() -> None:
-    assert worth_sending(_house("Дом 3 спальни, сад, звоните"), _wish(), now=NOW)
+def test_a_listing_without_any_price_is_not_sent_under_a_ceiling() -> None:
+    assert not worth_sending(_house("Дом 3 спальни, сад, звоните"), _wish(), now=NOW)
 
 
 def test_no_ceiling_no_cut() -> None:

@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 
 from sniffer.domain.price_numbers import (
@@ -35,6 +35,14 @@ from sniffer.domain.price_numbers import (
     numbers,
     plausible,
     scale,
+)
+from sniffer.domain.price_roles import (
+    BOT_ECHO,
+    BOT_HEADER_RE,
+    BOT_SUM,
+    BOT_SUM_RE,
+    is_reduced_to,
+    role_of,
 )
 from sniffer.domain.price_vocab import (
     AGGREGATOR_LINE_RE,
@@ -48,6 +56,7 @@ from sniffer.domain.price_vocab import (
     LABEL_FIELD_RE,
     LABEL_LEAD_RE,
     LABEL_RE,
+    LIST_PRICE_RE,
     MONEY,
     NEUTRAL_AFTER_RE,
     OTHER_AFTER_RE,
@@ -83,6 +92,10 @@ class PriceFact:
     ``text`` (сумма без пометки). ``bare`` — число без единицы и валюты, слишком
     малое для донгов («Цена 19.500»): ``value`` хранит его как написано, а масштаб
     выбирают границы правдоподобия.
+
+    ``role`` — чья это сумма, если не предмета (`price_roles`): такая сумма ценой не
+    бывает, но видна в `read_amounts`. Пустой ``raw`` у неё значит, что её отсеял бы и
+    словарь сборов: отпечаток личности такие суммы из текста не вырезает.
     """
 
     raw: str
@@ -93,6 +106,7 @@ class PriceFact:
     up_to: int | None = None
     value: float = 0.0
     bare: bool = False
+    role: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +143,8 @@ def _period(segment: str, post: str) -> str | None:
 def _source(lead: str, segment: str, *, carried: bool) -> str:
     bare = not segment.strip(" :—–-")
     if LABEL_RE.search(segment):
+        if LIST_PRICE_RE.search(segment):
+            return "weak"
         field = LABEL_LEAD_RE.match(segment) or LABEL_FIELD_RE.search(segment)
         return "label" if field else "inline"
     if bare and carried:
@@ -177,7 +193,33 @@ def _rejected(ctx: _Around, code: str | None) -> bool:
         or _names_a_fee(ctx.segment)
         or OTHER_AFTER_RE.match(ctx.post) is not None
         or SURCHARGE_RE.search(ctx.before) is not None
-        or UPTO_RE.search(ctx.segment) is not None
+        or (UPTO_RE.search(ctx.segment) is not None and not is_reduced_to(ctx.before))
+    )
+
+
+_WORTH_RE = re.compile(r"(?:стоимостью|trị\s+giá)\W*$", re.IGNORECASE)
+
+
+def _own_words(segment: str) -> str:
+    """Слова, которые относятся к самой сумме: от последней метки цены до неё.
+
+    «Стоимостью» и «trị giá» — не метка предмета, а хвост при чужом слове («шлем стоимостью
+    2 млн», «ТО стоимостью 4,2 млн»): там смотрим и слова до неё.
+    """
+    label = LABEL_RE.search(segment)
+    if label is None or _WORTH_RE.search(segment[: label.end()]):
+        return segment[-80:]
+    return segment[label.start() :]
+
+
+def _role(ctx: _Around, *, second: bool) -> str | None:
+    return role_of(
+        ctx.segment,
+        _own_words(ctx.segment),
+        ctx.post,
+        labelled=ctx.source == "label",
+        periodic=ctx.period is not None,
+        second=second,
     )
 
 
@@ -237,7 +279,9 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     ctx = _around(line, match, figure.end, carried=carried)
     unit, written = match.group("unit"), match.group("cur") or match.group("pcur")
     code = currency_code(written)
-    if _rejected(ctx, code) or not _unit_ok(unit, code, ctx):
+    role = _role(ctx, second=figure.start > match.start("lo"))
+    rejected = _rejected(ctx, code)
+    if (rejected and role is None) or code == "OTHER" or not _unit_ok(unit, code, ctx):
         return None
     low, high = figure.low, figure.high
     factor = scale(unit, written, code, low)
@@ -263,17 +307,26 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
         else None
     )
     raw = (ctx.segment[label.start() :] if label else "") + line[figure.start : figure.end]
+    if rejected:
+        raw = ""
     up_to = round(high * factor) if high else None
-    return PriceFact(raw.strip(), amount, code, ctx.period, ctx.source, up_to, low, bare)
+    return PriceFact(raw.strip(), amount, code, ctx.period, ctx.source, up_to, low, bare, role)
 
 
 def parse_prices(text: str) -> list[PriceFact]:
-    """Все суммы текста, которые похожи на цену самого предмета объявления.
+    """Суммы текста, которые могут быть ценой самого предмета объявления."""
+    return [fact for fact in read_amounts(text) if fact.role is None]
+
+
+def read_amounts(text: str) -> list[PriceFact]:
+    """Все суммы текста, похожие на деньги за предмет, вместе с чужими (`PriceFact.role`).
 
     Метка над списком («💰 Цены:») относится ко всем строкам списка, пока каждая
     из них содержит цену: цены по этажам и срокам идут именно так.
     """
     found: list[PriceFact] = []
+    header: list[PriceFact] = []
+    first = True
     carried = False
     for line in expand_compact(clean_text(text[:_MAX_TEXT])).splitlines():
         if len(line) <= _WINDOW and AGGREGATOR_LINE_RE.match(line):
@@ -286,9 +339,16 @@ def parse_prices(text: str) -> list[PriceFact]:
             for match in islice(AMOUNT_RE.finditer(line), _MAX_PER_LINE)
             if (fact := _fact(line, match, carried=carried)) is not None
         ]
+        # Сумма, которую отверг и словарь сборов (пустой `raw`), метку списку не продлевает.
+        priced = any(fact.raw for fact in here)
+        if BOT_SUM_RE.match(line):
+            here = [replace(fact, role=BOT_SUM) for fact in here]
+        elif first and BOT_HEADER_RE.match(line):
+            header, here = here, []
+        first = first and not line.strip()
         found.extend(here)
         stripped = BOUNDARY_RE.sub(" ", line).strip()
-        if stripped and not here:
+        if stripped and not priced:
             # Метка над списком — строка без цифр: «Цены:», «Условия аренды:».
             # Строка с цифрами, чью сумму отбросил контекст («Плата за
             # управление: 700 000»), метки списку не даёт.
@@ -297,4 +357,16 @@ def parse_prices(text: str) -> list[PriceFact]:
                 and not _DIGIT_RE.search(stripped)
                 and not INCLUDED_RE.search(stripped)
             )
-    return found
+    return _echoes(header, found) + found
+
+
+def _echoes(header: list[PriceFact], body: list[PriceFact]) -> list[PriceFact]:
+    """Шапка бота «💰 23 500 000 ₫», повторившая из текста сумму с известной чужой ролью.
+
+    Бот вынимает сумму из того же текста и роли её не знает. Если ту же сумму текст
+    называет и ценой, шапка права. Залог роли не имеет (`price_roles`) и шапку не
+    опровергает: он часто равен месяцу аренды.
+    """
+    priced = {fact.amount for fact in body if fact.role is None}
+    disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
+    return [replace(fact, role=BOT_ECHO) if fact.amount in disclaimed else fact for fact in header]

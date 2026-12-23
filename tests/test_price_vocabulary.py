@@ -56,7 +56,7 @@ def test_a_phrase_of_words_before_the_colon_still_makes_a_label() -> None:
     "text",
     [
         "аренда студии в центре 12 млн",
-        "цена ремонта 12 млн",
+        "цена студии сейчас 12 млн",
         "rent for the studio 12 млн",
     ],
 )
