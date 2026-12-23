@@ -4,7 +4,8 @@
     python -m sniffer.worker.price_roles --apply --ids 17:ab…,…   # исполнить одобренное
 
 Сухой прогон ничего не пишет: он печатает КАЖДУЮ карточку, чью лежащую цену сам текст
-называет расходом, ценой нового, взносом или слагаемым шапки бота
+называет расходом, ценой нового, взносом или слагаемым шапки бота, и каждую карточку продажи
+без цены или с невозможной ценой, если текст называет настоящую
 (`pipeline/correct_price.py`), — было, станет, причина и строка `approve`.
 
 **Пишется только названное.** `--apply` требует `--ids` — строки `approve` из сухого
@@ -17,7 +18,7 @@
 старше этого срока она не шлёт (`matching.worth_sending`). Мониторы MCP пропускают
 карточку по отметке в `listing_cleanup_events` — там же прежняя цена и причина.
 
-В отчёте номера, ссылки и суммы, без текстов объявлений.
+В отчёте номера, ссылки, суммы и запись цены с парой слов вокруг (`evidence`), без контактов.
 
 Коды: 0 — сделано (или сухой прогон); 1 — сбой; 2 — аргументы; 5 — прервано.
 """
@@ -40,7 +41,13 @@ from sniffer.db.repositories.price_correction import PriceCorrectionRepository
 from sniffer.domain import price_roles as roles
 from sniffer.domain.listing_patch import ListingWithText
 from sniffer.matching.rules import MONITOR_MAX_AGE
-from sniffer.pipeline.correct_price import Correction, approval, correct_price
+from sniffer.pipeline.correct_price import (
+    MISSING,
+    OUT_OF_BOUNDS,
+    Correction,
+    approval,
+    correct_price,
+)
 from sniffer.runtime.exits import class_chain, is_interrupt, reraise_if_not_ours
 
 EXIT_OK, EXIT_FAILURE, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 5
@@ -56,6 +63,9 @@ REASONS = {
     roles.INCOME: "доход от сдачи",
     roles.BOT_SUM: "слагаемое шапки бота",
     roles.BOT_ECHO: "шапка бота повторила чужую сумму",
+    roles.BOT_AREA: "площадь, принятая ботом за деньги",
+    MISSING: "цены не было, а в тексте она есть",
+    OUT_OF_BOUNDS: "за такую сумму это не продают",
 }
 _APPROVAL_RE = re.compile(r"([1-9]\d{0,17}):[0-9a-f]{12}")
 
@@ -82,12 +92,14 @@ class Report:
 
 
 def _facts(item: ListingWithText, text: str, correction: Correction) -> dict[str, Any]:
-    after = correction.patch.columns["price_amount"]
+    before, after = item.listing.price_amount, correction.patch.columns["price_amount"]
     return {
         "listing_id": item.listing.id,
         "url": item.listing.tg_link,
-        "before": f"{item.listing.price_amount:.0f}",
+        "category": item.listing.category,
+        "before": f"{before:.0f}" if before is not None else "неизвестно",
         "after": f"{after:.0f}" if after is not None else "неизвестно",
+        "evidence": correction.evidence[:160],
         "reason": REASONS[correction.role],
         "approve": approval(item.listing, text, correction),
     }

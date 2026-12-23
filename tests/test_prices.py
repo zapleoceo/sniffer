@@ -255,7 +255,6 @@ NOT_A_PRICE = [
         "🧧 СТОИМОСТЬ АРЕНДЫ:\n🏢 4-й этаж: по запросу", id="floor_number_under_a_price_header"
     ),
     pytest.param("☎️ 84905123456", id="phone_with_a_country_code_alone"),
-    pytest.param("Цена: 21.500.000 млн VND", id="implausibly_large"),
 ]
 
 # Суммы, которые разбор прочёл бы, но границы категории отбрасывают: без них
@@ -275,6 +274,15 @@ def test_things_that_are_not_the_price_are_not_read_as_one(text: str) -> None:
 @pytest.mark.parametrize("text", NOT_A_PRICE)
 def test_the_price_hint_agrees_without_a_category(text: str) -> None:
     assert price_hint(text) == ("", None)
+
+
+def test_trillions_are_read_only_when_the_category_picks_the_scale() -> None:
+    """«21.500.000 млн» — 21,5 млн с лишней единицей; угадывать это без границ нельзя."""
+    text = "Цена: 21.500.000 млн VND"
+    assert price_hint(text) == ("", None)
+    fact = parse_price(text, **APARTMENT)
+    assert fact is not None and fact.amount == 21_500_000
+    assert parse_price("Цена: 721.500.000 млн VND", **APARTMENT) is None
 
 
 def test_the_rent_next_to_the_noise_is_still_found() -> None:

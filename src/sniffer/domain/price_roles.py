@@ -27,6 +27,7 @@ INSTALMENT = "instalment"  # взнос или платёж рассрочки
 ACCESSORY = "accessory"  # цена шлема или багажника, а не предмета
 INCOME = "income"  # сколько предмет приносил в аренде
 BOT_SUM = "bot_sum"  # слагаемое шапки «23,5 + 59 = 82,5», которую сложил бот
+BOT_AREA = "bot_area"  # шапка бота прочла площадь деньгами: «32 м2» → «32 200 000 ₫»
 BOT_ECHO = "bot_echo"  # шапка бота повторила сумму, чья роль известна из текста
 
 # Слово между управляющим словом и суммой. Глагол сделки, отрицание и «цена» рвут связь:
@@ -140,7 +141,8 @@ _OLD_BEFORE = _before(
     r"(?:стар|прежн|прошл|первоначальн|изначальн)\w+\s+цен\w*|цен\w\s+(?:была|раньше)|"
     r"раньше|ранее|был[аои]?|вместо|(?:сниз|сниж|упал|опуст|скин|уступ)\w*(?:\s+цен\w*)?\s+с|"
     r"(?:old|previous|original)\s+price|was|previously|originally|instead\s+of|"
-    r"(?:reduced|dropped|down|lowered)\s+from|giá\s+cũ|trước\s+đây|thay\s+vì|"
+    r"(?:reduced|dropped|down|lowered)\s+from|"
+    r"giá(?:\s+bán)?\s+(?:cũ|ban\s+đầu)|trước\s+đây|thay\s+vì|"
     r"(?:giảm|hạ)(?:\s+giá)?\s+từ",
     1,
 )
@@ -183,7 +185,17 @@ _NEVER_PERIODIC = frozenset({SPEND, NEW_PRICE, ACCESSORY})
 # «65 200 000 ₫»; цену доказывает только сам текст поста.
 _BOT_MONEY = r"\d[\d .,]*\s*₫"
 BOT_SUM_RE = re.compile(rf"^\s*💰\s*{_BOT_MONEY}(?:\s*\+\s*{_BOT_MONEY})+\s*=")
-BOT_HEADER_RE = re.compile(rf"^\s*💰\s*{_BOT_MONEY}(?:\s*/\s*мес)?[\s\u2800\u200b]*$")
+BOT_HEADER_RE = re.compile(
+    rf"^\s*💰\s*{_BOT_MONEY}(?:\s*/\s*мес)?(?:\s*📉\s*{_BOT_MONEY})?[\s\u2800\u200b]*$"
+)
+# Бот читает «32 м2» как «32 млн 2»: в шапке стоит 32 200 000 ₫, а «93,4m2» даёт 93 600 000 ₫.
+_AREA_RE = re.compile(r"(?<![\d.,])(\d{1,4}(?:[.,]\d{1,2})?)\s*[мm]\s?[2²](?!\d)", re.IGNORECASE)
+
+
+def areas_as_money(text: str) -> set[int]:
+    """Суммы, которые бот-агрегатор выводит из площадей этого текста."""
+    areas = (float(match.group(1).replace(",", ".")) for match in _AREA_RE.finditer(text))
+    return {round(area * 1_000_000) + 200_000 for area in areas}
 
 
 def is_reduced_to(before: str) -> bool:

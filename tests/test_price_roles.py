@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 
 from sniffer.domain.listing_identity import identity_text
-from sniffer.domain.price_facts import parse_prices, read_amounts
+from sniffer.domain.price_facts import parse_prices, quote, read_amounts
 from sniffer.domain.prices import parse_price
 from sniffer.pipeline.listing_price import price_columns
 
@@ -199,3 +199,101 @@ def test_a_billion_tail_need_not_be_round() -> None:
 )
 def test_mileage_and_a_deposit_are_still_not_a_price(text: str) -> None:
     assert parse_price(text, category="motorbike", deal_type="sell") is None
+
+
+# Формы записи с живой доски, пересказаны своими словами: (категория, сторона, текст, цена).
+FORMS: list[tuple[str, str, str, int | None]] = [
+    ("motorbike", "sell", "Скутер 125, цена 9.000 млн", 9_000_000),
+    ("motorbike", "sell", "Скутер 125, цена 10.200 🍋", 10_200_000),
+    ("motorbike", "sell", "Скутер 125\n10.000.000 млн", 10_000_000),
+    ("motorbike", "sell", "Скутер 125\n5000000🍋", 5_000_000),
+    ("bicycle", "sell", "Велосипед\n2.200 млн", 2_200_000),
+    ("house", "rent_out", "Дом у моря. Стоимость 14.000.000 млн", 14_000_000),
+    ("apartment", "sell", "Căn hộ, giá: 2.500 triệu", 2_500_000_000),
+    ("motorbike", "sell", "Скутер 125, пробег 15к\n8.000.000, торг присутствует", 8_000_000),
+    ("motorbike", "sell", "ПРОДАМ СКУТЕР — 50 КУБОВ\n10.500.000", 10_500_000),
+    ("motorbike", "sell", "Скутер 125\n7.000.000 (возможен торг)", 7_000_000),
+    ("motorbike", "sell", "Скутер, ремонт карбюратора ( 1.000.000 ), шины новые", None),
+    ("motorbike", "sell", "Скутер, залог 5.000.000, документы на руках", None),
+    ("motorbike", "sell", "Скутер 2.100.543, пробег 100.000", None),
+    ("apartment", "rent_out", "1️⃣2️⃣🔣5️⃣0️⃣0️⃣🔣0️⃣0️⃣0️⃣/месяц", 12_500_000),
+    ("motorbike", "sell", "Скутер 125\n1️⃣9️⃣🔣0️⃣0️⃣0️⃣🔣0️⃣0️⃣0️⃣", 19_000_000),
+    ("house", "sell", "Bán nhà, giá chỉ 9,7 tỷ\n- Giá bán ban đầu: 11,5 tỷ", 9_700_000_000),
+    ("house", "sell", "Giá bán cũ: 11,5 tỷ\nGiá bán mới: 11,9 tỷ", 11_900_000_000),
+    # Рядом с обычной ценой новое чтение молчит, даже если его сумма меньше.
+    ("apartment", "rent_out", "Квартира 15 млн. Phí dịch vụ 2.000.000.", 15_000_000),
+    ("apartment", "rent_out", "Квартира 15 млн. 2.000.000, торг", 15_000_000),
+    ("apartment", "rent_out", "Cho thuê 15 triệu/tháng hoặc bán 2.500 triệu", 15_000_000),
+    ("apartment", "rent_out", "Cho thuê 15 triệu/tháng. Giá: 12.000 triệu", 15_000_000),
+    ("apartment", "rent_out", "Cho thuê hoặc bán, giá: 2.500 triệu", None),
+    ("house", "sell", "Bán nhà, giá: 150.000 triệu", None),
+    ("motorbike", "sell", "Honda 15 млн\nYamaha, 8.000.000, торг", 15_000_000),
+    ("motorbike", "sell", "Honda: цена 9.000 млн\nYamaha: цена 12.000 млн", 9_000_000),
+    ("motorbike", "sell", "Скутер, цена 15 млн, пробег 1.200.000.", 15_000_000),
+    # Конец фразы не делает сумму ценой: слова перед ней называют что угодно.
+    ("apartment", "sell", "Bán căn hộ 2PN. Phí môi giới 100.000.000.", None),
+    ("apartment", "sell", "Bán căn hộ 2PN. Phí môi giới 100.000.000, thương lượng", None),
+    ("motorbike", "sell", "Куплю байк, бюджет 5.000.000.", None),
+    ("motorbike", "sell", "Куплю байк, бюджет 9.000 млн.", None),
+    ("motorbike", "sell", "Скутер. Задаток 5.000.000. Торг уместен", None),
+    ("motorbike", "sell", "Скутер, кредит 5.000.000, взнос 2.000.000.", None),
+    ("motorbike", "sell", "Скутер. Пробег 1.200.000. Штраф 3.000.000.", None),
+    ("apartment", "rent_out", "Сдам студию. Коммуналка 2.000.000.", None),
+    # Другая валюта.
+    ("motorbike", "sell", "Скутер. 5.000.000 тенге, торг", None),
+    ("motorbike", "sell", "Скутер. 5.000.000 IDR, торг", None),
+    ("motorbike", "sell", "Скутер. 5.000.000 ₸, торг", None),
+    ("motorbike", "sell", "Скутер, цена 9.000 млн тенге", None),
+    ("motorbike", "sell", "Скутер, цена 9.000 млн ₸", None),
+]
+
+
+@pytest.mark.parametrize(("category", "deal", "text", "price"), FORMS)
+def test_written_forms(category: str, deal: str, text: str, price: int | None) -> None:
+    found = parse_price(text, category=category, deal_type=deal)
+    assert (found.amount if found is not None else None) == price
+
+
+@pytest.mark.parametrize(
+    ("text", "price"),
+    [
+        ("💰 32 200 000 ₫\n32 м², балкон\n11.500.000/месяц", 11_500_000),
+        ("💰 20 200 000 ₫  📉 32 200 000 ₫\n20м2\n10.500.000/месяц", 10_500_000),
+        ("💰 30 200 000 ₫\nПлощадь: 30 м²\nВода: 150 000 донгов/человек", None),
+        ("💰 32 200 000 ₫\n32 м², балкон\nЦена 32,2 млн", 32_200_000),  # совпало случайно
+        ("💰 32 000 000 ₫\n32 м², балкон", 32_000_000),  # площадь бот пишет с «200 000»
+    ],
+)
+def test_an_area_in_the_bot_header_is_not_a_price(text: str, price: int | None) -> None:
+    found = parse_price(text, category="apartment", deal_type="rent_out")
+    assert (found.amount if found is not None else None) == price
+
+
+def test_new_written_forms_do_not_change_the_identity_of_stored_posts() -> None:
+    about = "Скутер в хорошем состоянии, резина свежая, масло меняли, документы на руках"
+    first, second = f"{about}\n8.000.000, торг", f"{about}\n7.000.000, торг"
+    assert identity_text(first) != identity_text(second)
+
+
+ABOUT = "Скутер в хорошем состоянии, резина свежая, масло меняли, документы на руках"
+
+
+@pytest.mark.parametrize(
+    ("price", "stripped"),
+    [
+        # Триллионы разбор раньше отбрасывал, и запись осталась в ключах собранных карточек.
+        ("Цена: 21.500.000 млн", False),
+        ("8.000.000, торг", False),
+        # Девять миллиардов он читал и вырезал.
+        ("Цена: 9.000 млн", True),
+        ("Цена: 9 млн", True),
+    ],
+)
+def test_a_new_reading_keeps_the_identity_key_of_stored_posts(price: str, stripped: bool) -> None:
+    assert (identity_text(f"{ABOUT}\n{price}") == identity_text(ABOUT)) is stripped
+
+
+def test_the_quote_shows_the_words_around_and_hides_contacts() -> None:
+    text = "Продам дом\nТел 0905 123 456, цена 5 млрд, пишите @someone\nещё строка"
+    assert quote(text, "цена 5 млрд") == "Тел …, цена 5 млрд, пишите …"
+    assert quote(text, "нет такой") == "нет такой"

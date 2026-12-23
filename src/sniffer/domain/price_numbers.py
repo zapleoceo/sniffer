@@ -47,6 +47,19 @@ _INDEX_RATIO = 50
 _SPACED_INDEX_RATIO = 3
 
 
+# С этого числа единица «миллион» лишняя: «Цена 9.000 млн», «10.000.000 млн».
+REDUNDANT_UNIT_FROM = 1_000
+_WRITTEN_OUT_RE = re.compile(r"\d{1,3}(?:([ .,])\d{3})(?:\1\d{3})+")
+
+
+def is_round_millions(raw: str) -> bool:
+    """«8.000.000», «10 500 000»: миллионы группами через один знак, круглые до 10 тысяч."""
+    if _WRITTEN_OUT_RE.fullmatch(raw) is None:
+        return False
+    value = int(re.sub(r"\D", "", raw))
+    return value >= 1_000_000 and value % 10_000 == 0
+
+
 def expand_compact(text: str) -> str:
     """«9tr5» → «9.5 tr»: так число читается обычным разбором."""
 

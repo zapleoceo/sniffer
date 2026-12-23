@@ -35,7 +35,8 @@ def identity_text(text: str) -> str:
     stripped = text
     # Суммы с чужой ролью вырезаются тоже: так ключ не меняется у уже собранных объявлений.
     # Длинные сначала: «15.000.000 VND» не должен потерять только «15.000.000».
-    for raw in sorted({fact.raw for fact in read_amounts(text) if fact.raw}, key=len, reverse=True):
+    raws = {fact.raw for fact in read_amounts(text) if fact.raw and fact.keyed}
+    for raw in sorted(raws, key=len, reverse=True):
         stripped = stripped.replace(raw, " ")
     return normalized(stripped)
 

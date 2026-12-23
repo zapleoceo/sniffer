@@ -4,8 +4,11 @@
 суммы разошлись — выбор мог быть осознанным. Здесь условие другое и строже: сам текст
 доказывает, что лежащая в базе сумма — расход, цена нового, взнос или слагаемое шапки
 бота, и нигде не называет её ценой. Такую карточку правим: доказанная цена, если она в
-тексте есть, иначе «неизвестно». Всё остальное — в том числе цена, которой в тексте нет
-вовсе (она приехала с более свежей копии, `pipeline/duplicates.py`), — остаётся.
+тексте есть, иначе «неизвестно». У продажи поправимы ещё две вещи, и только на доказанную
+цену, единственную в тексте: колонка пуста (`MISSING`) или в ней сумма, за которую такое не продают
+(`OUT_OF_BOUNDS`: квартира «за 8,5 млн» — это её месячная аренда). Всё остальное — в том
+числе цена, которой в тексте нет вовсе (она приехала с более свежей копии,
+`pipeline/duplicates.py`), — остаётся.
 """
 
 from __future__ import annotations
@@ -16,16 +19,20 @@ from dataclasses import dataclass
 from datetime import UTC
 
 from sniffer.domain.listing_patch import ListingPatch
-from sniffer.domain.price_facts import PriceFact, read_amounts
-from sniffer.domain.price_roles import BOT_ECHO, BOT_SUM
-from sniffer.domain.prices import parse_price
+from sniffer.domain.price_bounds import price_bounds
+from sniffer.domain.price_facts import PriceFact, quote, read_amounts
+from sniffer.domain.price_roles import BOT_AREA, BOT_ECHO, BOT_SUM
+from sniffer.domain.prices import parse_price, possible_prices
 from sniffer.domain.records import Listing
 from sniffer.pipeline.enrich_price import PRICE_ATTRIBUTES
 from sniffer.pipeline.listing_price import price_columns
 
 TO_PRICE = "price_role.to_price"
 TO_UNKNOWN = "price_role.to_unknown"
-_BOT_ROLES = frozenset({BOT_SUM, BOT_ECHO})
+_BOT_ROLES = frozenset({BOT_SUM, BOT_ECHO, BOT_AREA})
+# Не роли сумм, а причины правки карточки ПРОДАЖИ.
+MISSING = "missing"  # цены в карточке нет, а текст её называет
+OUT_OF_BOUNDS = "out_of_bounds"  # в карточке сумма, за которую такое не продают
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,12 +41,13 @@ class Correction:
 
     patch: ListingPatch
     role: str
+    evidence: str = ""  # запись цены и слова вокруг неё, для глаз
 
 
 def _amounts(fact: PriceFact) -> set[int]:
     """Все значения, которые могла дать эта запись: голое «19.500» — тысячи или миллионы."""
     values = {round(fact.value * scale) for scale in (1_000, 1_000_000)} if fact.bare else set()
-    return values | {fact.amount} | ({fact.up_to} if fact.up_to else set())
+    return values | {n for n in (fact.amount, fact.up_to, fact.spare) if n}
 
 
 def wrong_role(listing: Listing, text: str) -> str | None:
@@ -58,13 +66,33 @@ def wrong_role(listing: Listing, text: str) -> str | None:
     return role
 
 
+def _sale_gap(listing: Listing, text: str) -> str | None:
+    """Карточка продажи без цены или с суммой вне границ категории (месячная аренда, взнос).
+
+    Прежняя сумма здесь текстом не опровергнута, поэтому и новая должна быть бесспорной:
+    два дома, вилка или цена «при ранней оплате» рядом с обычной — выбор человека.
+    """
+    if listing.deal_type != "sell":
+        return None
+    if len(possible_prices(text, category=listing.category, deal_type="sell")) != 1:
+        return None
+    if listing.price_amount is None:
+        return MISSING
+    bounds = price_bounds(listing.category, listing.deal_type)
+    if bounds is None or bounds[0] <= listing.price_amount <= bounds[1]:
+        return None
+    return OUT_OF_BOUNDS
+
+
 def correct_price(listing: Listing, text: str) -> Correction | None:
     """Правка карточки или `None`, если её цена не опровергнута."""
-    role = wrong_role(listing, text)
-    if role is None:
-        return None
     found = parse_price(text, category=listing.category, deal_type=listing.deal_type)
     new = price_columns(found, listing.deal_type)
+    role = wrong_role(listing, text)
+    if role is None and new.amount is not None:
+        role = _sale_gap(listing, text)
+    if role is None:
+        return None
     held = PRICE_ATTRIBUTES & set(listing.attributes)
     stale = tuple(sorted(held - set(new.attributes)))
     columns = {
@@ -72,8 +100,9 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
         "price_currency": new.currency,
         "price_period": new.period,
     }
+    raw = quote(text, found.raw) if found is not None and new.amount is not None else ""
     outcome = TO_UNKNOWN if new.amount is None else TO_PRICE
-    return Correction(ListingPatch(columns, new.attributes, (outcome,), stale), role)
+    return Correction(ListingPatch(columns, new.attributes, (outcome,), stale), role, raw)
 
 
 def approval(listing: Listing, text: str, correction: Correction) -> str:

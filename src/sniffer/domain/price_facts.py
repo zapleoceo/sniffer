@@ -30,17 +30,21 @@ from itertools import islice
 
 from sniffer.domain.price_numbers import (
     MIN_PLAUSIBLE_VND,
+    REDUNDANT_UNIT_FROM,
     currency_code,
     expand_compact,
+    is_round_millions,
     numbers,
     plausible,
     scale,
 )
 from sniffer.domain.price_roles import (
+    BOT_AREA,
     BOT_ECHO,
     BOT_HEADER_RE,
     BOT_SUM,
     BOT_SUM_RE,
+    areas_as_money,
     is_reduced_to,
     role_of,
 )
@@ -81,6 +85,18 @@ _LETTERS_RE = re.compile(r"[^\W\d_]")
 _NOISE_RE = re.compile(r"#\w+|<[^>]*>")
 _HASHTAG_RE = re.compile(r"#[\w-]+")
 _DIGIT_RE = re.compile(r"\d")
+# «8.000.000, торг», «5.000.000 (возможен торг)»: торгуются только о цене.
+_BARGAIN_RE = re.compile(
+    r"\s*[,(—–-]?\s*(?:(?:возможен|уместен|небольшой|разумный|есть|без|có|slightly)\s+)?"
+    r"(?:торг[ау]?(?!\w)|thương\s+lượng|nego)",
+    re.IGNORECASE,
+)
+_FOREIGN_SIGN_RE = re.compile(r"\s*[\U000020a0-\U000020bf]")
+_CONTACT_RE = re.compile(
+    r"@\w+|(?:https?://|t\.me/)\S+"
+    r"|(?<![\d.,])(?:(?:\+\s?\d|84|0)(?:[ .()-]{0,2}\d){8,12}|[78](?:[ .()-]{0,2}\d){10})(?!\d)"
+)
+_QUOTE = 35
 _LABELED = frozenset({"label", "weak", "inline"})
 
 
@@ -91,13 +107,21 @@ class PriceFact:
     ``source`` — сила пометки: ``label`` («Цена:», «Аренда» в начале фразы),
     ``weak`` (метка и слова без двоеточия), ``inline`` (метка в середине фразы:
     «Прошёл ТО стоимостью 4,2 млн»), ``money`` (значок денег перед суммой),
-    ``text`` (сумма без пометки). ``bare`` — число без единицы и валюты, слишком
-    малое для донгов («Цена 19.500»): ``value`` хранит его как написано, а масштаб
-    выбирают границы правдоподобия.
+    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами и торг, см. `_bare_number`).
+    ``bare`` — число без единицы и валюты, слишком малое для донгов («Цена 19.500»):
+    ``value`` хранит его как написано, а масштаб выбирают границы правдоподобия.
 
     ``role`` — чья это сумма, если не предмета (`price_roles`): такая сумма ценой не
     бывает, но видна в `read_amounts`. Пустой ``raw`` у неё значит, что её отсеял бы и
     словарь сборов: отпечаток личности такие суммы из текста не вырезает.
+
+    ``spare`` — вторая трактовка записи с лишней единицей: «Цена 9.000 млн» у байка — это
+    9 миллионов, а «2.500 triệu» у квартиры — 2,5 миллиарда. Берётся, лишь когда
+    буквальной цены в тексте нет (`prices.choose_price`); без категории выбирать нечем, и
+    «21.500.000 млн» — не цена.
+
+    ``keyed`` — вырезать ли сумму из отпечатка личности: формы, которые разбор научился читать
+    позже, не вырезаются, иначе ключ собранных объявлений сменился бы.
     """
 
     raw: str
@@ -109,6 +133,8 @@ class PriceFact:
     value: float = 0.0
     bare: bool = False
     role: str | None = None
+    spare: int | None = None
+    keyed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,8 +267,32 @@ def _figure_ends(post: str, *, periodic: bool) -> bool:
     return periodic or WORD_AFTER_RE.match(post) is None or NEUTRAL_AFTER_RE.match(post) is not None
 
 
+def _bargained(ctx: _Around) -> bool:
+    """С суммы начинается фраза, а за ней торг: «8.000.000, торг».
+
+    Конец фразы ничего не доказывает («Phí môi giới 100.000.000.»), а слова перед суммой
+    могут называть что угодно: комиссию, задаток, бюджет покупателя. Перечислить их нельзя,
+    поэтому сумма после слов остаётся неизвестной.
+    """
+    return not ctx.segment.strip() and _BARGAIN_RE.match(ctx.post) is not None
+
+
+def _spare_ok(ctx: _Around) -> bool:
+    """Запись с лишней единицей названа ценой: «Цена 9.000 млн» или строка из одной суммы.
+
+    «Бюджет 9.000 млн» и «9.000 млн тенге» — нет.
+    """
+    named = ctx.source in {"label", "money"} or ctx.alone or _bargained(ctx)
+    return (
+        named
+        and _FOREIGN_SIGN_RE.match(ctx.post) is None
+        and _figure_ends(ctx.post, periodic=ctx.period is not None)
+    )
+
+
 def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
-    """Число без единицы и валюты: ``price``, ``small`` (цена в сокращении) или ``None``.
+    """Число без единицы и валюты: ``price``, ``small`` (цена в сокращении),
+    ``digits`` (миллионы выписаны полностью, и о них торгуются) или ``None``.
 
     Не год, не этаж, не телефон и не номер: без метки порог выше, потому что
     нечем отличить цену от «2025». «Цена 19.500» у байка и «Цена 8.5» у квартиры —
@@ -262,7 +312,7 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
         return None
     periodic = _period("", ctx.post) is not None
     if ctx.source == "text" and not (ctx.alone or periodic):
-        return None
+        return "digits" if is_round_millions(match.group("lo")) and _bargained(ctx) else None
     if (1_000_000 if ctx.source == "text" and not periodic else 100_000) <= amount < 2_000_000_000:
         return "price"
     if amount >= 100_000:
@@ -292,18 +342,25 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     # `round`, а не `int`: «2.05 млн» в числах с плавающей точкой — 2049999.9999999998, и
     # усечение давало 2 049 999 ₫ вместо 2 050 000 (у 3,6% десятичных записей).
     amount = round(low * factor)
-    bare = False
+    bare, keyed, spare, source = False, True, None, ctx.source
+    if factor == 10**6 and low >= REDUNDANT_UNIT_FROM:
+        # «9.000 млн», «10.000.000 🍋»: группа нулей уже сказала то же, что единица.
+        spare = round(low * (1_000 if low < 1_000_000 else 1)) if _spare_ok(ctx) else None
+        # Буквально — триллионы: раньше запись отбрасывалась, поэтому ключ личности её не знает.
+        keyed = plausible(amount, code or "VND")
     if unit is None and code is None:
         verdict = _bare_number(match, amount, ctx)
         if verdict is None:
             return None
         bare = verdict == "small"
+        if verdict == "digits":
+            keyed, source = False, verdict
     elif unit is None and code == "VND" and amount < MIN_PLAUSIBLE_VND:
         # «Цена: 6.500 ₫» у скутера — это 6,5 миллиона: продавцы опускают тысячи.
         # Масштаб, как у числа без валюты, выбирают границы правдоподобия.
         bare = ctx.source != "text" or ctx.alone
     code = code or "VND"
-    if not (bare or plausible(amount, code)):
+    if not (bare or plausible(amount, code) or (spare and plausible(spare, code))):
         return None
     label = (
         (LABEL_RE.search(ctx.segment) or WEAK_LABEL_RE.search(ctx.segment))
@@ -314,7 +371,9 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     if rejected:
         raw = ""
     up_to = round(high * factor) if high else None
-    return PriceFact(raw.strip(), amount, code, ctx.period, ctx.source, up_to, low, bare, role)
+    return PriceFact(
+        raw.strip(), amount, code, ctx.period, source, up_to, low, bare, role, spare, keyed
+    )
 
 
 def parse_prices(text: str) -> list[PriceFact]:
@@ -332,7 +391,8 @@ def read_amounts(text: str) -> list[PriceFact]:
     header: list[PriceFact] = []
     first = True
     carried = False
-    for line in expand_compact(clean_text(text[:_MAX_TEXT])).splitlines():
+    cleaned = expand_compact(clean_text(text[:_MAX_TEXT]))
+    for line in cleaned.splitlines():
         if len(line) <= _WINDOW and AGGREGATOR_LINE_RE.match(line):
             continue
         # Хэштег — ярлык, а не текст: «#от10до15млн» — корзина фильтра агрегатора,
@@ -361,11 +421,14 @@ def read_amounts(text: str) -> list[PriceFact]:
                 and not _DIGIT_RE.search(stripped)
                 and not INCLUDED_RE.search(stripped)
             )
-    return _echoes(header, found) + found
+    return _echoes(header, found, areas_as_money(cleaned) if header else set()) + found
 
 
-def _echoes(header: list[PriceFact], body: list[PriceFact]) -> list[PriceFact]:
+def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> list[PriceFact]:
     """Шапка бота «💰 23 500 000 ₫», повторившая из текста сумму с известной чужой ролью.
+
+    Или принявшая за деньги площадь (`areas`): 24.12.2026 так стояли десятки квартир, где
+    настоящую аренду продавец набрал цифрами-эмодзи, а бот её не прочёл.
 
     Бот вынимает сумму из того же текста и роли её не знает. Если ту же сумму текст
     называет и ценой, шапка права. Залог роли не имеет (`price_roles`) и шапку не
@@ -373,4 +436,17 @@ def _echoes(header: list[PriceFact], body: list[PriceFact]) -> list[PriceFact]:
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
-    return [replace(fact, role=BOT_ECHO) if fact.amount in disclaimed else fact for fact in header]
+    roles = dict.fromkeys(areas - priced, BOT_AREA) | dict.fromkeys(disclaimed, BOT_ECHO)
+    return [replace(fact, role=roles.get(fact.amount)) for fact in header]
+
+
+def quote(text: str, raw: str) -> str:
+    """Запись цены со словами вокруг неё, без контактов: по ней человек проверяет правку."""
+    for line in expand_compact(clean_text(text[:_MAX_TEXT])).splitlines():
+        at = line.find(raw)
+        if raw and at >= 0:
+            # Контакты прячем до обрезки: половина телефона на телефон уже не похожа.
+            left = _CONTACT_RE.sub("…", line[:at])[-_QUOTE:]
+            right = _CONTACT_RE.sub("…", line[at + len(raw) :])[:_QUOTE]
+            return " ".join(f"{left}{raw}{right}".split())
+    return raw
