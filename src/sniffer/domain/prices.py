@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from sniffer.domain.price_bounds import price_bounds
 from sniffer.domain.price_facts import PriceFact, parse_prices
-from sniffer.domain.price_numbers import MAX_PLAUSIBLE_VND
+from sniffer.domain.price_numbers import MAX_PLAUSIBLE_VND, plausible
 from sniffer.domain.price_vocab import RENT_LABEL_RE, SELL_LABEL_RE, TO_MONTH
 
 __all__ = [
@@ -45,7 +45,7 @@ def _vnd(fact: PriceFact, *, rent: bool) -> float:
 def _resolved(fact: PriceFact, bounds: tuple[int, int] | None, *, rent: bool) -> PriceFact | None:
     """Факт внутри границ; сокращённое число получает тот масштаб, что в границы входит."""
     if bounds is None:
-        return None if fact.bare else fact
+        return fact if not fact.bare and plausible(fact.amount, fact.currency) else None
     scales = (1_000, 1_000_000) if fact.bare else (1,)
     for scale in scales:
         candidate = (

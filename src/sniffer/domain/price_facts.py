@@ -107,8 +107,10 @@ class PriceFact:
 
     ``spare`` — вторая трактовка записи с лишней единицей: «Цена 9.000 млн» у байка — это
     9 миллионов, а «2.500 triệu» у квартиры — 2,5 миллиарда. Берётся, лишь когда первая вышла
-    за границы категории. ``keyed`` — вырезать ли сумму из отпечатка личности: формы, которые
-    разбор научился читать позже, не вырезаются, иначе ключ собранных объявлений сменился бы.
+    за границы категории; без категории выбирать нечем, и «21.500.000 млн» — не цена.
+
+    ``keyed`` — вырезать ли сумму из отпечатка личности: формы, которые разбор научился читать
+    позже, не вырезаются, иначе ключ собранных объявлений сменился бы.
     """
 
     raw: str
@@ -323,8 +325,8 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
     if factor == 10**6 and low >= REDUNDANT_UNIT_FROM:
         # «9.000 млн», «10.000.000 🍋»: группа нулей уже сказала то же, что единица.
         spare = round(low * (1_000 if low < 1_000_000 else 1))
-        if not plausible(amount, code or "VND"):
-            amount, spare, keyed = spare, None, False
+        # Буквально — триллионы: раньше запись отбрасывалась, поэтому ключ личности её не знает.
+        keyed = plausible(amount, code or "VND")
     if unit is None and code is None:
         verdict = _bare_number(match, amount, ctx)
         if verdict is None:
@@ -335,7 +337,7 @@ def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None
         # Масштаб, как у числа без валюты, выбирают границы правдоподобия.
         bare = ctx.source != "text" or ctx.alone
     code = code or "VND"
-    if not (bare or plausible(amount, code)):
+    if not (bare or plausible(amount, code) or (spare and plausible(spare, code))):
         return None
     label = (
         (LABEL_RE.search(ctx.segment) or WEAK_LABEL_RE.search(ctx.segment))
