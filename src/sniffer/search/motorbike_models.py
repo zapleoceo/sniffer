@@ -264,6 +264,9 @@ MOTORBIKE_MODELS: tuple[MotorbikeModel, ...] = (
     MotorbikeModel("panigale", "ducati", BODY_MANUAL, (), None, r"\bpanigale\b"),
 )
 
+# Коды моделей справочника: значения фильтра `model` публичного каталога и жёсткого слежения.
+MODEL_SLUGS: frozenset[str] = frozenset(model.slug for model in MOTORBIKE_MODELS)
+
 # Модельный ряд по категориям — таблица, а не проверка «а мотобайк ли это».
 # Нужна потому, что имя модели вне своей категории означает другое: «квартира
 # Vision» — это название дома, а не Honda Vision, и подставленный туда байк увёл

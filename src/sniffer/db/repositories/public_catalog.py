@@ -8,13 +8,14 @@ from decimal import Decimal
 from re import fullmatch
 from typing import Any, cast
 
-from sqlalchemy import Integer, Row, Select, and_, case, func, or_, select
+from sqlalchemy import Row, Select, and_, case, func, or_, select
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from sniffer.db.models import Chat, Listing, RawMessage
 from sniffer.db.repositories.base import Repository
+from sniffer.db.repositories.listing_filters import BOOL_FIELDS, NUMBER_FIELDS, apply_filters
 from sniffer.domain.districts import PLACE_BY_SLUG
 from sniffer.domain.passport import Category, Currency, PricePeriod
 from sniffer.domain.public_catalog import Deal, Filters, Page, PublicListing
@@ -26,8 +27,6 @@ PAGE_WINDOWS: tuple[int | None, ...] = (5_000, 50_000, None)
 # Only controlled taxonomy is returned; title, summary, seller, raw text, message media,
 # custom attributes and arbitrary strings must not enter the public projection.
 _DEALS = ("sell", "rent_out", "wanted")
-_BOOL_FIELDS = ("furnished", "balcony")
-_NUMBER_FIELDS = ("rooms", "area_m2", "engine_cc", "year")
 
 
 def _public_rows(cities: Collection[str]) -> Select[Any]:
@@ -73,7 +72,7 @@ def _public_rows(cities: Collection[str]) -> Select[Any]:
     )
     fields = tuple(
         Listing.attributes[key].astext.label(key)
-        for key in (*_BOOL_FIELDS, *_NUMBER_FIELDS, "model", "kitchen")
+        for key in (*BOOL_FIELDS, *NUMBER_FIELDS, "area_m2", "model", "kitchen")
     )
     # The verified archive projection uses the legacy raw record as provenance, not its
     # persisted model summary. Match the original key in the exact format the projector uses.
@@ -129,71 +128,6 @@ def _public_rows(cities: Collection[str]) -> Select[Any]:
             or_(public_tg, public_chotot),
         )
     )
-
-
-def validate_filters(spec: Filters, models: Collection[str]) -> None:
-    if spec.district is not None:
-        place = PLACE_BY_SLUG.get(spec.district)
-        if place is None or (spec.city is not None and spec.city != place.city):
-            raise ValueError("Unknown district for this city; use catalog_guide.")
-    low, high = spec.min_price_vnd, spec.max_price_vnd
-    if low is not None and high is not None and low > high:
-        raise ValueError("min_price_vnd exceeds max_price_vnd")
-    if spec.model is not None and _model_slug(spec.model) not in models:
-        raise ValueError("Unknown catalog model slug; omit the filter to browse.")
-
-
-def _model_slug(name: str) -> str:
-    return name.strip().replace("-", "_").replace(" ", "_")
-
-
-def _match(query: Select[Any], spec: Filters, models: Collection[str]) -> Select[Any]:
-    for column, value in (
-        (Listing.city, spec.city),
-        (Listing.district, spec.district),
-        (Listing.category, spec.category),
-        (Listing.deal_type, spec.deal_type),
-        (Listing.price_period, spec.price_period),
-    ):
-        if value is not None:
-            query = query.where(column == value)
-    if spec.district is not None:
-        location = PLACE_BY_SLUG.get(spec.district)
-        if location is None:
-            raise ValueError("Unknown district; use catalog_guide.")
-        query = query.where(Listing.city == location.city)
-    if spec.source is not None:
-        query = query.where(
-            Listing.source.in_(
-                ("telegram_archive", "archive") if spec.source == "telegram" else ("chotot",)
-            )
-        )
-    if spec.source_reference_only:
-        query = query.where(or_(Listing.source == "chotot", RawMessage.origin_kind == "forward"))
-    low, high = spec.min_price_vnd, spec.max_price_vnd
-    if low is not None and high is not None and low > high:
-        raise ValueError("min_price_vnd exceeds max_price_vnd")
-    if low is not None:
-        query = query.where(Listing.price_currency == Currency.VND, Listing.price_amount >= low)
-    if high is not None:
-        query = query.where(Listing.price_currency == Currency.VND, Listing.price_amount <= high)
-    if spec.model is not None:
-        model = spec.model.strip().replace("-", "_").replace(" ", "_")
-        if model not in models:
-            raise ValueError("Unknown catalog model slug; omit the filter to browse.")
-        query = query.where(Listing.attributes["model"].astext == model)
-    if spec.min_rooms is not None:
-        raw = Listing.attributes["rooms"].astext
-        rooms = case((raw.op("~")(r"^[0-9]{1,2}$"), sql_cast(raw, Integer)), else_=None)
-        query = query.where(rooms >= spec.min_rooms, rooms <= 30)
-    for key in _BOOL_FIELDS:
-        flag = getattr(spec, key)
-        if flag is not None:
-            query = query.where(Listing.attributes[key].astext == str(flag).lower())
-    if spec.separate_kitchen is not None:
-        states = ("separate",) if spec.separate_kitchen else ("shared",)
-        query = query.where(Listing.attributes["kitchen"].astext.in_(states))
-    return query
 
 
 def _number(value: str | None, low: int, high: int) -> int | None:
@@ -263,7 +197,7 @@ class PublicCatalogRepository(Repository):
         than `limit` matches already holds the newest of them, so the answer equals the
         unbounded one; a short window widens until the last step reads everything.
         """
-        query = _match(_public_rows(self._cities), spec, self._models)
+        query = apply_filters(_public_rows(self._cities), spec, self._models)
         top = before_id
         if top is None:
             top = int(await self._session.scalar(select(func.max(Listing.id))) or 0) + 1

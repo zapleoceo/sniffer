@@ -73,7 +73,11 @@ def make_server(*, personal: bool = False) -> FastMCP:
     async def search_listings(
         filters: Filters | None = None, before_id: Cursor | None = None, limit: PageSize = 20
     ) -> Page:
-        """Filter public listings by location, category, deal, price, or known features."""
+        """Filter public listings by place, deal, price, engine, year, area, rooms or features.
+
+        Ranges are inclusive on both ends. A listing whose fact is unknown never passes a
+        filter on that fact. Prices are compared in VND only.
+        """
         async with repository() as repo:
             return await repo.page(filters or Filters(), before_id=before_id, limit=limit)
 
