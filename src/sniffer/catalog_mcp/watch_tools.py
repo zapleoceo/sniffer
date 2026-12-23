@@ -22,7 +22,7 @@ from sniffer.search.motorbike_models import MODEL_SLUGS
 MODELS = MODEL_SLUGS
 _Ctx = Context[Any, Any, Request]
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
-_START = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+_START = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
 _STOP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
 
 
@@ -59,7 +59,11 @@ async def _scope(
 def register_watches(server: FastMCP) -> None:
     @server.tool(annotations=_START)
     async def create_watch(ctx: _Ctx, filters: WatchFilters) -> CatalogWatch:
-        """Start free Telegram updates for new matching public listings; no backlog."""
+        """Run your one free Telegram monitor for new matching public listings; no backlog.
+
+        An account has one active monitor: another filter replaces the current one, which
+        stays in history. Repeating the same filter changes nothing.
+        """
         if not filters.city or not filters.category or not filters.deal_type:
             raise ValueError("Specify city, category and deal_type before subscribing.")
         if filters.city not in ALL_CITY_NAMES:
@@ -70,12 +74,12 @@ def register_watches(server: FastMCP) -> None:
 
     @server.tool(annotations=_READ)
     async def list_watches(ctx: _Ctx) -> list[CatalogWatch]:
-        """List only the watches attached to your own Telegram account."""
+        """List the active monitor attached to your own Telegram account."""
         async with _scope(ctx) as (repo, chat):
             return await repo.active(chat)
 
     @server.tool(annotations=_STOP)
     async def stop_watch(ctx: _Ctx, watch_id: Cursor) -> bool:
-        """Stop one of your own Telegram watches, identified by list_watches."""
+        """Stop your own Telegram monitor, identified by list_watches; safe to repeat."""
         async with _scope(ctx, mutation=True) as (repo, chat):
             return await repo.stop(chat, watch_id)

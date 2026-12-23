@@ -225,6 +225,7 @@ catalog_watches                                     # 027: no historic backlog o
 catalog_watch_delivered                 # 027: cross-watch duplicate delivery guard
 catalog_agent_settings                  # 028: owner-managed catalogue agent revisions
 broker_agent_prompts                    # 029: shared Sniffer prompt revisions
+catalog_watch_history                   # 030: replaced and stopped free monitors
 SENTINELS
 }
 
