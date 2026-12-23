@@ -74,7 +74,7 @@ class PriceCorrectionRepository(ListingEnrichmentRepository):
         if not await self.apply(row, patch, *_same_old_post(row, min_age)):
             return False
         before = {
-            "price_amount": str(row.price_amount),
+            "price_amount": str(row.price_amount) if row.price_amount is not None else None,
             "price_currency": row.price_currency,
             "price_period": row.price_period,
             "attributes": {k: v for k, v in row.attributes.items() if k in PRICE_ATTRIBUTES},

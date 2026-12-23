@@ -53,6 +53,12 @@ def _resolved(fact: PriceFact, bounds: tuple[int, int] | None, *, rent: bool) ->
         )
         if bounds[0] <= _vnd(candidate, rent=rent) <= bounds[1]:
             return candidate
+    if fact.spare is not None:
+        ratio = fact.amount // fact.spare
+        up_to = fact.up_to // ratio if fact.up_to else None
+        return _resolved(
+            replace(fact, amount=fact.spare, up_to=up_to, spare=None), bounds, rent=rent
+        )
     return None
 
 

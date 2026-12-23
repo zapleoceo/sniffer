@@ -15,7 +15,13 @@ import sniffer.worker.price_roles as command
 from sniffer.domain import price_roles as roles
 from sniffer.domain.listing_patch import ListingWithText
 from sniffer.domain.records import Listing
-from sniffer.pipeline.correct_price import Correction, approval, correct_price
+from sniffer.pipeline.correct_price import (
+    MISSING,
+    OUT_OF_BOUNDS,
+    Correction,
+    approval,
+    correct_price,
+)
 from tests.test_price_roles import CBR300
 
 NOW = datetime(2026, 12, 24, 9, tzinfo=UTC)
@@ -194,7 +200,52 @@ def test_nothing_runs_without_an_explicit_list(
 
 def test_every_role_has_a_reason() -> None:
     names = {value for name, value in vars(roles).items() if name.isupper() and name[0] != "_"}
-    assert {value for value in names if isinstance(value, str)} == set(command.REASONS)
+    expected = {value for value in names if isinstance(value, str)} | {MISSING, OUT_OF_BOUNDS}
+    assert expected == set(command.REASONS)
+
+
+SOLD = "Bán căn hộ 60m2 gần biển\nĐang cho thuê 8 triệu/tháng\n- Giá bán: 2,43 tỷ"
+
+
+@pytest.mark.parametrize(("price", "reason"), [(None, MISSING), (8_000_000, OUT_OF_BOUNDS)])
+def test_a_sale_without_a_possible_price_takes_the_proven_one(
+    price: int | None, reason: str
+) -> None:
+    stored = card(price, category="apartment")
+    found = correct_price(stored, SOLD)
+    assert found is not None and (found.role, found.evidence) == (reason, "Giá bán: 2,43 tỷ")
+    fixed = found.patch.applied_to(stored)
+    assert (fixed.price_amount, fixed.price_period) == (Decimal(2_430_000_000), "once")
+    assert correct_price(fixed, SOLD) is None
+
+
+@pytest.mark.parametrize(
+    ("stored", "text"),
+    [
+        (card(None, category="apartment"), "Bán căn hộ, cho thuê được 8 triệu/tháng"),
+        (card(8_000_000, category="apartment"), "Bán căn hộ, cho thuê được 8 triệu/tháng"),
+        (card(2_500_000_000, category="apartment"), SOLD),  # обе в границах: выбор человека
+        (card(None, category="apartment", deal_type="rent_out"), "Сдам студию, 8 млн в месяц"),
+    ],
+)
+def test_a_sale_without_proof_and_a_rent_are_left_alone(stored: Listing, text: str) -> None:
+    assert correct_price(stored, text) is None
+
+
+def test_the_report_shows_an_unknown_price_the_category_and_the_words() -> None:
+    base = Base()
+    base.items = {1: ListingWithText(card(None, category="apartment"), SOLD)}
+    (row,) = base.dry_run().rows
+    assert (row["before"], row["after"]) == ("неизвестно", "2430000000")
+    assert (row["category"], row["evidence"]) == ("apartment", "Giá bán: 2,43 tỷ")
+    assert base.apply(row["approve"]) == {1: "written"}
+
+
+def test_an_area_read_as_money_gives_way_to_the_real_rent() -> None:
+    stored = card(32_200_000, category="apartment", deal_type="rent_out", price_period="month")
+    found = correct_price(stored, "💰 32 200 000 ₫\n32 м², балкон\n1️⃣1️⃣⚪️5️⃣0️⃣0️⃣⚪️0️⃣0️⃣0️⃣")
+    assert found is not None and found.role == roles.BOT_AREA
+    assert found.patch.columns["price_amount"] == Decimal(11_500_000)
 
 
 class Boom(Exception):
