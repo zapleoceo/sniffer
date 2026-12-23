@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -18,6 +19,7 @@ from sniffer.db.repositories.listing_cleanup import (
     StaleListingCleanup,
     StaleOverview,
 )
+from sniffer.db.repositories.listing_filters import apply_filters
 from sniffer.domain.listing_state import (
     REASON_EXPIRED,
     REASON_SCREEN,
@@ -25,6 +27,7 @@ from sniffer.domain.listing_state import (
     listing_cutoff,
 )
 from sniffer.domain.model_key import model_aliases
+from sniffer.domain.public_catalog import Filters
 from sniffer.domain.records import Listing, MatchFilter
 
 
@@ -146,6 +149,17 @@ class ListingRepository(Repository):
             statement = statement.where(models.Listing.id < before_id)
         rows = await self._session.scalars(statement.order_by(models.Listing.id).limit(limit))
         return [to_listing(row) for row in rows]
+
+    async def strictly_matching(
+        self, ids: Collection[int], spec: Filters, *, model_slugs: Collection[str]
+    ) -> set[int]:
+        """Какие из карточек `ids` проходят строгий фильтр: неизвестное значение — отказ.
+
+        Тот же SQL, что у публичного поиска и личных рассылок (`listing_filters`): своё
+        условие здесь однажды разошлось бы с ним на границе диапазона.
+        """
+        query = select(models.Listing.id).where(models.Listing.id.in_(ids))
+        return set(await self._session.scalars(apply_filters(query, spec, model_slugs)))
 
     async def first_unready_id(self, *, after_id: int, verdict_before: datetime) -> int | None:
         """Наименьший `id` карточки, которой ещё нельзя доверять, — среди ВСЕХ карточек.

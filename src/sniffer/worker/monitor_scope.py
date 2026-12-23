@@ -42,6 +42,7 @@ from sniffer.domain.quota import Channel, Claim
 from sniffer.domain.records import SubscriptionState
 from sniffer.matching import filter_for, score, worth_sending
 from sniffer.matching.rules import MONITOR_MAX_AGE
+from sniffer.search.motorbike_models import MODEL_SLUGS
 from sniffer.worker.monitor_queue import LOCAL_ZONE, after_quiet, payload, scheduled
 
 log = structlog.get_logger(__name__)
@@ -108,6 +109,12 @@ async def serve_slot(
     if subscription.hard_filter is not None:
         # Жёсткие условия подписки (`domain.hard_filter`): неизвестное — отказ, а не пропуск.
         candidates = [item for item in candidates if subscription.hard_filter.accepts(item)]
+        strict = subscription.hard_filter.strict
+        if strict is not None and candidates:
+            passed = await stores.listings.strictly_matching(
+                [item.id for item in candidates if item.id], strict, model_slugs=MODEL_SLUGS
+            )
+            candidates = [item for item in candidates if item.id in passed]
     shown = await stores.ledger.seen(
         subscription.user_id, [item.id for item in candidates if item.id], moment
     )

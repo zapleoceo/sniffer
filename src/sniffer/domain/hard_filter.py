@@ -22,6 +22,8 @@
   района не нашёл, слова-адреса из `place_words` (улицы, которых в справочнике нет). Известный район
   ВНЕ списка — отказ: «Gò Găng» и юг не подходят, и расширять список здесь нечем. Координат у
   карточек нет, радиус от точки считать не из чего, и выдумывать его по названию улицы нельзя.
+* `strict` — фильтр публичного каталога (`domain.public_catalog.Filters`): цена, объём двигателя,
+  год, площадь, сделка, источник. Обе границы включительно, неизвестное — отказ.
 
 Разбор JSON падает на неизвестном ключе или требовании: опечатка в фильтре, молча превратившаяся в
 «фильтра нет», разослала бы всё подряд — подписка с больным фильтром уходит в карантин.
@@ -35,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from sniffer.domain.districts import PLACE_BY_SLUG
 from sniffer.domain.facts_text import fold
+from sniffer.domain.public_catalog import Filters
 
 if TYPE_CHECKING:
     from sniffer.domain.records import Listing
@@ -42,7 +45,7 @@ if TYPE_CHECKING:
 BALCONY = "balcony"
 SEPARATE_KITCHEN = "separate_kitchen"
 REQUIREMENTS = frozenset({BALCONY, SEPARATE_KITCHEN})
-_KEYS = frozenset({"require", "districts", "place_words", "allow_unknown"})
+_KEYS = frozenset({"require", "districts", "place_words", "allow_unknown", "strict"})
 # Требования, неизвестное по которым подписка может явно разрешить (`allow_unknown`).
 # Кухня сюда не входит: её неизвестное по-прежнему отказ.
 UNKNOWN_ALLOWED = frozenset({BALCONY})
@@ -79,6 +82,9 @@ class HardFilter:
     # Требования, по которым НЕИЗВЕСТНОЕ не отказ, а проход с пометкой в уведомлении. Пусто
     # у каждого фильтра, который не включил политику явно: прежнее строгое поведение.
     allow_unknown: frozenset[str] = frozenset()
+    # Строгий фильтр по фактам карточки (цена, объём, год, сделка…) — тот же контракт, что у
+    # публичного поиска. Его исполняет SQL (`ListingRepository.strictly_matching`), не `accepts`.
+    strict: Filters | None = None
 
     @classmethod
     def from_json(cls, raw: dict[str, Any] | None) -> HardFilter | None:
@@ -111,7 +117,7 @@ class HardFilter:
             raise ValueError(f"hard_filter: allow_unknown не поддерживает {bad}")
         if not allow_unknown <= require:
             raise ValueError("hard_filter: allow_unknown допустим только для заданных require")
-        return cls(require, districts, words, allow_unknown)
+        return cls(require, districts, words, allow_unknown, _strict(raw))
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -121,6 +127,8 @@ class HardFilter:
         }
         if self.allow_unknown:  # ключ появляется только у включивших политику
             data["allow_unknown"] = sorted(self.allow_unknown)
+        if self.strict is not None:
+            data["strict"] = self.strict.model_dump(mode="json", exclude_defaults=True)
         return data
 
     def accepts(self, listing: Listing) -> bool:
@@ -163,6 +171,18 @@ class HardFilter:
         return any(
             re.search(rf"(?<!\w){re.escape(word)}(?!\w)", folded) for word in self.place_words
         )
+
+
+def _strict(raw: dict[str, Any]) -> Filters | None:
+    """Ключа нет — фильтра нет. Пустой или больной фильтр — ошибка: иначе он пропускал бы всё."""
+    if "strict" not in raw:
+        return None
+    spec = Filters.model_validate(raw["strict"])
+    if spec == Filters():
+        raise ValueError("hard_filter: strict без единого условия")
+    if spec.source_reference_only:
+        raise ValueError("hard_filter: source_reference_only в слежении не поддерживается")
+    return spec
 
 
 def _balcony(attributes: dict[str, Any], folded: str) -> bool | None:

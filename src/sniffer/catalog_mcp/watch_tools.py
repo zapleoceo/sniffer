@@ -13,13 +13,13 @@ from starlette.requests import Request
 
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.catalog_watches import CatalogWatch, CatalogWatchRepository
-from sniffer.db.repositories.public_catalog import validate_filters
+from sniffer.db.repositories.listing_filters import validate_filters
 from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.public_catalog import Cursor
 from sniffer.search.market_terms import ALL_CITY_NAMES
-from sniffer.search.motorbike_models import MOTORBIKE_MODELS
+from sniffer.search.motorbike_models import MODEL_SLUGS
 
-MODELS = frozenset(model.slug for model in MOTORBIKE_MODELS)
+MODELS = MODEL_SLUGS
 _Ctx = Context[Any, Any, Request]
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 _START = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
