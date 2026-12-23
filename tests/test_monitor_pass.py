@@ -166,7 +166,8 @@ async def test_the_rate_is_not_asked_when_no_slot_needs_it(monkeypatch: pytest.M
 async def test_a_dollar_slot_resumes_from_the_same_place_when_the_rate_returns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    world = install(monkeypatch, subscriptions=[usd_subscription()], page=[listing()])
+    priced = listing(price_amount=Decimal(5_000_000), price_currency="VND")
+    world = install(monkeypatch, subscriptions=[usd_subscription()], page=[priced])
     matcher = MonitorAgent(rate=Rates(None, RATE))
 
     assert await matcher.tick(now=NOW) == 0
@@ -174,6 +175,13 @@ async def test_a_dollar_slot_resumes_from_the_same_place_when_the_rate_returns(
 
     ((_spec, after_id, _limit),) = world.listings.asked
     assert after_id == 0, "курсор стоял: ничего не пропущено"
+
+
+async def test_an_unknown_price_is_not_sent_to_a_slot_with_a_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install(monkeypatch, subscriptions=[usd_subscription()], page=[listing()])
+    assert await MonitorAgent(rate=Rates(RATE)).tick(now=NOW) == 0
 
 
 async def test_a_failed_rate_is_not_asked_again_on_every_pass(
