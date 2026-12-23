@@ -20,7 +20,8 @@ from datetime import UTC
 
 from sniffer.domain.listing_patch import ListingPatch
 from sniffer.domain.price_bounds import price_bounds
-from sniffer.domain.price_facts import PriceFact, quote, read_amounts
+from sniffer.domain.price_facts import PriceFact, read_amounts
+from sniffer.domain.price_quote import quote
 from sniffer.domain.price_roles import BOT_AREA, BOT_ECHO, BOT_SUM
 from sniffer.domain.prices import parse_price, possible_prices
 from sniffer.domain.records import Listing

@@ -92,11 +92,6 @@ _BARGAIN_RE = re.compile(
     re.IGNORECASE,
 )
 _FOREIGN_SIGN_RE = re.compile(r"\s*[\U000020a0-\U000020bf]")
-_CONTACT_RE = re.compile(
-    r"@\w+|(?:https?://|t\.me/)\S+"
-    r"|(?<![\d.,])(?:(?:\+\s?\d|84|0)(?:[ .()-]{0,2}\d){8,12}|[78](?:[ .()-]{0,2}\d){10})(?!\d)"
-)
-_QUOTE = 35
 _LABELED = frozenset({"label", "weak", "inline"})
 
 
@@ -438,15 +433,3 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
     roles = dict.fromkeys(areas - priced, BOT_AREA) | dict.fromkeys(disclaimed, BOT_ECHO)
     return [replace(fact, role=roles.get(fact.amount)) for fact in header]
-
-
-def quote(text: str, raw: str) -> str:
-    """Запись цены со словами вокруг неё, без контактов: по ней человек проверяет правку."""
-    for line in expand_compact(clean_text(text[:_MAX_TEXT])).splitlines():
-        at = line.find(raw)
-        if raw and at >= 0:
-            # Контакты прячем до обрезки: половина телефона на телефон уже не похожа.
-            left = _CONTACT_RE.sub("…", line[:at])[-_QUOTE:]
-            right = _CONTACT_RE.sub("…", line[at + len(raw) :])[:_QUOTE]
-            return " ".join(f"{left}{raw}{right}".split())
-    return raw

@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 
 from sniffer.domain.listing_identity import identity_text
-from sniffer.domain.price_facts import parse_prices, quote, read_amounts
+from sniffer.domain.price_facts import parse_prices, read_amounts
 from sniffer.domain.prices import parse_price
 from sniffer.pipeline.listing_price import price_columns
 
@@ -291,9 +291,3 @@ ABOUT = "Скутер в хорошем состоянии, резина све�
 )
 def test_a_new_reading_keeps_the_identity_key_of_stored_posts(price: str, stripped: bool) -> None:
     assert (identity_text(f"{ABOUT}\n{price}") == identity_text(ABOUT)) is stripped
-
-
-def test_the_quote_shows_the_words_around_and_hides_contacts() -> None:
-    text = "Продам дом\nТел 0905 123 456, цена 5 млрд, пишите @someone\nещё строка"
-    assert quote(text, "цена 5 млрд") == "Тел …, цена 5 млрд, пишите …"
-    assert quote(text, "нет такой") == "нет такой"
