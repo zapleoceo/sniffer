@@ -28,8 +28,10 @@ NOW = datetime.now(UTC).replace(microsecond=0)
 
 
 async def _bike(session: AsyncSession, number: int, price: int | None) -> Listing:
+    """Пересланный пост: личный монитор берёт только ссылки на оригинал."""
+    origin = {"origin_kind": "forward", "origin_chat_tg_id": -1002, "origin_msg_id": number}
     (raw_id,) = await RawMessageRepository(session).add_many(
-        [raw(-1001, number, 72, f"{CBR300}\n№ {number}")]
+        [raw(-1001, number, 72, f"{CBR300}\n№ {number}", **origin)]
     )
     return await ListingRepository(session).add(
         Listing(
@@ -39,13 +41,13 @@ async def _bike(session: AsyncSession, number: int, price: int | None) -> Listin
             city="nha_trang",
             title="Honda CBR300R",
             summary="",
-            tg_link=f"https://t.me/a_group/{number}",
+            tg_link=f"https://t.me/b_group/{number}",
             posted_at=NOW - timedelta(hours=72),
             price_amount=Decimal(price) if price is not None else None,
             price_currency="VND" if price is not None else None,
             price_period="once" if price is not None else None,
             attributes={"price_up_to": 59_000_000, "brand": "honda"},
-            external_id=f"-1001:{number}",
+            external_id=f"-1002:{number}",
         )
     )
 
