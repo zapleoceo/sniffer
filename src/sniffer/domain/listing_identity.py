@@ -21,7 +21,7 @@ import hashlib
 
 from sniffer.domain.fingerprint import fingerprint, normalized
 from sniffer.domain.origin import same_post_key
-from sniffer.domain.price_facts import parse_prices
+from sniffer.domain.price_facts import read_amounts
 
 # Нормализованный остаток без цены короче этого — ключа нет: однострочники вроде
 # «Сдам студию, тел. …» у разных людей совпадают сами собой. Порог осторожный и
@@ -33,8 +33,9 @@ _VERSION = "v1"
 def identity_text(text: str) -> str:
     """Нормализованный текст без найденных в нём цен."""
     stripped = text
+    # Суммы с чужой ролью вырезаются тоже: так ключ не меняется у уже собранных объявлений.
     # Длинные сначала: «15.000.000 VND» не должен потерять только «15.000.000».
-    for raw in sorted({fact.raw for fact in parse_prices(text) if fact.raw}, key=len, reverse=True):
+    for raw in sorted({fact.raw for fact in read_amounts(text) if fact.raw}, key=len, reverse=True):
         stripped = stripped.replace(raw, " ")
     return normalized(stripped)
 
