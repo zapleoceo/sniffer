@@ -136,8 +136,8 @@ async def test_watch_personal_mcp_to_telegram_with_real_db(
         watch_id = created["result"]["structuredContent"]["id"]
         repeat = await call(owner_key, "create_watch", filters=HOUSE)
         assert repeat.json()["result"]["structuredContent"]["id"] == watch_id
-        intersect = await call(owner_key, "create_watch", filters=HOUSE | {"min_rooms": 1})
-        other_watch_id = intersect.json()["result"]["structuredContent"]["id"]
+        changed = await call(owner_key, "create_watch", filters=HOUSE | {"min_rooms": 1})
+        assert changed.json()["result"]["structuredContent"]["id"] == watch_id
         assert (await call(other_key, "list_watches")).json()["result"]["structuredContent"] == {
             "result": []
         }
@@ -146,16 +146,12 @@ async def test_watch_personal_mcp_to_telegram_with_real_db(
         next_key = await _telegram_connection(OWNER)
         assert (await call(owner_key, "list_watches")).status_code == 401
         reads = (await call(next_key, "list_watches")).json()
-        assert [r["id"] for r in reads["result"]["structuredContent"]["result"]] == [
-            watch_id,
-            other_watch_id,
-        ]
+        assert [r["id"] for r in reads["result"]["structuredContent"]["result"]] == [watch_id]
         sends: list[tuple[int, str]] = []
 
         async def send(chat: int, message: str) -> None:
             sends.append((chat, message))
 
-        assert await catalog_watches.tick(send)
         assert await catalog_watches.tick(send)
         assert sends == []
         async with sessions.begin() as session:
@@ -181,14 +177,13 @@ async def test_watch_personal_mcp_to_telegram_with_real_db(
             session.add(observed)
             await session.execute(text("UPDATE catalog_watches SET next_check_at = now()"))
         assert await catalog_watches.tick(send)
-        assert await catalog_watches.tick(send)
         assert [chat for chat, _ in sends] == [OWNER]
         assert link in sends[0][1] and "14 000 000" in sends[0][1]
         assert "Прямая ссылка" in sends[0][1]
         stop = (await call(next_key, "stop_watch", watch_id=watch_id)).json()
         assert stop["result"]["structuredContent"] == {"result": True}
-        stop = (await call(next_key, "stop_watch", watch_id=other_watch_id)).json()
-        assert stop["result"]["structuredContent"] == {"result": True}
+        stop = (await call(next_key, "stop_watch", watch_id=watch_id)).json()
+        assert stop["result"]["structuredContent"] == {"result": False}, "a repeat is harmless"
         assert not await catalog_watches.tick(send)
         async with sessions() as session:
             repository = CatalogWatchRepository(session)

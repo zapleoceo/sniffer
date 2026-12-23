@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from secrets import token_urlsafe
+from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import Select, select, text
@@ -19,7 +20,6 @@ from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.public_catalog import PublicListing
 
 TOKEN_PREFIX = "snw_"
-MAX_WATCHES = 10
 
 
 class CatalogWatch(BaseModel):
@@ -66,9 +66,16 @@ class CatalogWatchRepository(Repository):
         return int(tg_chat_id) if tg_chat_id is not None else None
 
     async def start(self, tg_chat_id: int, filters: WatchFilters) -> CatalogWatch:
-        # The caller acquires the credential's row lock before entering this method.
-        # The lock serializes watch-count and duplicate checks for concurrent calls.
-        params = {"chat": tg_chat_id, "filters": filters.model_dump_json(exclude_none=True)}
+        """Run this filter as the account's only free monitor, replacing the previous one.
+
+        The caller holds the credential row lock (`authenticate(lock=True)`), so concurrent
+        calls of one account run one after another and can not leave two monitors behind.
+        Repeating the current filter changes nothing: same monitor, same starting point.
+        """
+        params: dict[str, Any] = {
+            "chat": tg_chat_id,
+            "filters": filters.model_dump_json(exclude_none=True),
+        }
         records = await self._session.execute(
             text(
                 """SELECT id, filters, created_at FROM catalog_watches WHERE tg_chat_id = :chat
@@ -78,21 +85,34 @@ class CatalogWatchRepository(Repository):
         )
         if record := records.mappings().one_or_none():
             return CatalogWatch.model_validate(record)
-        count = await self._session.execute(
-            text("SELECT COUNT(*) FROM catalog_watches WHERE tg_chat_id = :chat"), params
-        )
-        if count.scalar_one() >= MAX_WATCHES:
-            raise ValueError("You already have 10 watches. Stop an old watch first.")
+        running = await self.active(tg_chat_id)
+        if len(running) > 1:
+            # Left from the time when several were allowed: which one to drop is not ours to pick.
+            raise ValueError(
+                f"You have {len(running)} monitors, the limit is one. Use list_watches and "
+                "stop_watch to leave at most one, then try again."
+            )
         # Omit the catalog's existing contents, including freshly reprojected old posts.
         head: Select[tuple[int]] = select(Listing.id).order_by(Listing.id.desc()).limit(1)
-        current = (await self._session.execute(head)).scalar_one_or_none() or 0
-        result = await self._session.execute(
-            text(
-                """INSERT INTO catalog_watches (tg_chat_id, filters, after_id)
+        params["head"] = (await self._session.execute(head)).scalar_one_or_none() or 0
+        if running:
+            params["watch"] = running[0].id
+            await self._session.execute(
+                text(
+                    """INSERT INTO catalog_watch_history
+                        (watch_id, tg_chat_id, filters, started_at, reason)
+                    SELECT id, tg_chat_id, filters, created_at, 'replaced'
+                    FROM catalog_watches WHERE id = :watch AND tg_chat_id = :chat"""
+                ),
+                {"watch": running[0].id, "chat": tg_chat_id},
+            )
+            statement = """UPDATE catalog_watches SET filters = CAST(:filters AS jsonb),
+                created_at = CURRENT_TIMESTAMP, next_check_at = CURRENT_TIMESTAMP, after_id = :head
+                WHERE id = :watch AND tg_chat_id = :chat RETURNING id, filters, created_at"""
+        else:
+            statement = """INSERT INTO catalog_watches (tg_chat_id, filters, after_id)
                 VALUES (:chat, CAST(:filters AS jsonb), :head) RETURNING id, filters, created_at"""
-            ),
-            params | {"head": current},
-        )
+        result = await self._session.execute(text(statement), params)
         return CatalogWatch.model_validate(result.mappings().one())
 
     async def active(self, tg_chat_id: int) -> list[CatalogWatch]:
@@ -106,10 +126,17 @@ class CatalogWatchRepository(Repository):
         return [CatalogWatch.model_validate(row) for row in result.mappings()]
 
     async def stop(self, tg_chat_id: int, watch_id: int) -> bool:
+        """Stop and keep a record. `False`: nothing of yours runs under this id (safe to repeat)."""
         result = await self._session.execute(
             text(
-                """DELETE FROM catalog_watches WHERE tg_chat_id = :chat AND id = :watch
-                RETURNING id"""
+                """WITH ended AS (
+                    DELETE FROM catalog_watches WHERE tg_chat_id = :chat AND id = :watch
+                    RETURNING id, tg_chat_id, filters, created_at
+                )
+                INSERT INTO catalog_watch_history
+                    (watch_id, tg_chat_id, filters, started_at, reason)
+                SELECT id, tg_chat_id, filters, created_at, 'stopped' FROM ended
+                RETURNING watch_id"""
             ),
             {"chat": tg_chat_id, "watch": watch_id},
         )

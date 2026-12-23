@@ -28,6 +28,7 @@ from sniffer.db.models.catalog import (
 from sniffer.db.models.catalog_watches import (
     catalog_watch_credentials,
     catalog_watch_delivered,
+    catalog_watch_history,
     catalog_watches,
 )
 from sniffer.db.models.clients import Passport, PassportEvent, User
@@ -89,6 +90,7 @@ __all__ = [
     "catalog_agent_settings",
     "catalog_watch_credentials",
     "catalog_watch_delivered",
+    "catalog_watch_history",
     "catalog_watches",
     "coverage",
     "news_processing",
