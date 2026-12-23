@@ -62,7 +62,8 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
         return None
     found = parse_price(text, category=listing.category, deal_type=listing.deal_type)
     new = price_columns(found, listing.deal_type)
-    stale = tuple(sorted(k for k in PRICE_ATTRIBUTES & set(listing.attributes) - set(new.attributes)))
+    held = PRICE_ATTRIBUTES & set(listing.attributes)
+    stale = tuple(sorted(held - set(new.attributes)))
     columns = {
         "price_amount": new.amount,
         "price_currency": new.currency,
