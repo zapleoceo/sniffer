@@ -23,6 +23,9 @@ from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.hard_filter import HardFilter
 from sniffer.domain.passport import Budget, Category, Currency, Intent, Passport, PricePeriod
 from sniffer.domain.public_catalog import Filters
+from sniffer.domain.records import Listing
+from sniffer.sources.base import RawItem
+from sniffer.worker.chotot_sync import listing_from_ad
 
 CITY = "nha_trang"
 BIKES: dict[str, Any] = {
@@ -82,6 +85,57 @@ MOTORCYCLES = BIKES | {
     "motorbike_body_types": ["con_tay"],
     "motorbike_body_model_exceptions": ["pg_1"],
 }
+
+
+def _raw_motorcycle_offers(moment: datetime) -> list[Listing]:
+    """Use raw marketplace input and the real ingestion mapper, not pre-filled attributes."""
+    offers = [
+        RawItem(
+            source="chotot",
+            external_id="901",
+            url="https://www.chotot.com/901.htm",
+            title="Yamaha PG-1",
+            text="Xe đẹp, giấy tờ đầy đủ",
+            price_vnd=29_500_000,
+            posted_at=moment,
+            raw={"motorbiketype": 2},
+        ),
+        RawItem(
+            source="chotot",
+            external_id="902",
+            url="https://www.chotot.com/902.htm",
+            title="Yamaha NVX 155cc",
+            text="Xe đẹp, giấy tờ đầy đủ",
+            price_vnd=20_000_000,
+            posted_at=moment,
+            raw={"motorbiketype": 1},
+        ),
+    ]
+    return [listing_from_ad(item, city=CITY, category=Category.MOTORBIKE) for item in offers]
+
+
+def test_raw_offers_preserve_pg1_inferred_engine_and_scooter_type() -> None:
+    pg1, scooter = _raw_motorcycle_offers(datetime.now(UTC))
+    assert pg1.attributes["model"] == "pg_1"
+    assert pg1.attributes["engine_cc"] == 114
+    assert pg1.attributes["transmission"] == "semi"
+    assert scooter.attributes["model"] == "nvx"
+    assert scooter.attributes["engine_cc"] == 155
+    assert scooter.attributes["body_type"] == "tay_ga"
+
+
+async def test_raw_offers_ingest_and_match_strict_motorcycle_filter(
+    db_session: AsyncSession,
+) -> None:
+    repo = ListingRepository(db_session)
+    for listing in _raw_motorcycle_offers(datetime.now(UTC)):
+        assert await repo.upsert_external(listing)
+    rows = (await db_session.execute(select(models.Listing.id, models.Listing.external_id))).all()
+    ids = {row.external_id: row.id for row in rows}
+    assert set(ids) == {"901", "902"}
+    spec = Filters.model_validate(MOTORCYCLES)
+    assert await repo.strictly_matching(list(ids.values()), spec, model_slugs=()) == {ids["901"]}
+    assert await _found(db_session, spec) == {ids["901"]}
 
 
 async def test_non_scooter_filter_in_catalog_and_existing_monitor(

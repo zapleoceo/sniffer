@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -88,10 +89,10 @@ def test_mcp_search_accepts_the_motorcycle_preset(monkeypatch: pytest.MonkeyPatc
     seen: list[Filters] = []
 
     @asynccontextmanager
-    async def no_database():
+    async def no_database() -> AsyncIterator[None]:
         yield None
 
-    async def page(self, spec: Filters, **kwargs: Any) -> Page:
+    async def page(self: PublicCatalogRepository, spec: Filters, **kwargs: Any) -> Page:
         seen.append(spec)
         return Page(items=[], next_before_id=None)
 
