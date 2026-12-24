@@ -33,6 +33,7 @@ from sniffer.domain.price_numbers import (
     REDUNDANT_UNIT_FROM,
     currency_code,
     expand_compact,
+    factor,
     is_round_millions,
     numbers,
     plausible,
@@ -302,19 +303,26 @@ def _with_terms(ctx: _Around) -> bool:
 
 
 def _confirms(line: str, match: re.Match[str]) -> set[int]:
-    """Сумма без единицы, которую текст называет, а шапка бота могла повторить верно.
+    """Другое чтение суммы текста, которое шапка бота могла повторить верно.
 
     «200 донгов» — продавец опустил тысячи, и стул стоит 200 000, а не 200 миллионов;
-    «за 15.500.000+залог» — выписано целиком, хотя ценой без метки не считается.
+    «за 15.500.000+залог» — выписано целиком, хотя ценой без метки не считается;
+    «iPhone за 7.750 млн» — 7 750 000 с лишней единицей, а не миллиарды.
     Залог, сбор и сумма с чужой ролью шапку не подтверждают.
     """
     figure = numbers(match)
-    if figure is None or match.group("unit"):
+    if figure is None:
+        return set()
+    unit = match.group("unit")
+    spare = factor(unit) == 10**6 and figure.low >= REDUNDANT_UNIT_FROM
+    if unit and not spare:
         return set()
     ctx = _around(line, match, figure.end, carried=False)
     code = currency_code(match.group("cur") or match.group("pcur"))
-    if _rejected(ctx, None, code) or _role(ctx, second=False) is not None:
+    if _rejected(ctx, unit, code) or _role(ctx, second=False) is not None:
         return set()
+    if spare:
+        return {round(figure.low * (1_000 if figure.low < 1_000_000 else 1))}
     if code == "VND" and figure.low < 1_000:
         return {round(figure.low * 1_000)}
     return {round(figure.low)} if is_round_millions(match.group("lo")) else set()
@@ -489,7 +497,7 @@ def _echoes(
 
     Сумму, которую текст ценой не повторил, помечаем ``header``: бот складывает в шапку и
     доход, и пробег, поэтому она уступает любой цене самого текста (`prices._tiers`).
-    ``named`` — суммы, которые текст назвал без единицы (`_confirms`): они её подтверждают.
+    ``named`` — другие чтения сумм текста (`_confirms`): они её подтверждают.
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced

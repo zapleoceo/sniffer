@@ -163,6 +163,16 @@ def test_a_header_confirms_thousands_left_out_by_the_seller(text: str, price: in
     assert price_hint(text)[1] == price
 
 
+def test_a_header_confirms_a_sum_with_a_spare_unit() -> None:
+    assert price_hint("💰 7 750 000 ₫\niPhone за 7.750 млн")[1] == 7_750_000
+
+
+@pytest.mark.parametrize("header", ["2 500 000 000", "2 500 000"])
+def test_a_flat_written_the_same_way_stays_in_billions(header: str) -> None:
+    text = f"💰 {header} ₫\nBán căn hộ 2PN, 2.500 triệu"
+    assert read(text, "apartment", "sell") == 2_500_000_000
+
+
 RENT_IN_FULL = """💰 15 500 000 ₫/мес
 Сдаётся квартира. За 15.500.000+залог 1 мес. К/у около 2,5 млн в месяц"""
 
