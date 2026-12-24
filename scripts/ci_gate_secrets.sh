@@ -23,7 +23,8 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
   [ -f "$f" ] || continue
   case "$f" in .github/workflows/*) continue;; esac
-  if git diff -U0 "$BASE" "$HEAD" -- "$f" | grep -E "^\+" | grep -Eq "$PATTERNS"; then
+  # не grep -q: ранний выход роняет git diff по SIGPIPE, и с pipefail секрет не виден
+  if git diff -U0 "$BASE" "$HEAD" -- "$f" | grep -E "^\+" | grep -E "$PATTERNS" >/dev/null; then
     echo "::error file=$f::похоже на секрет в добавленных строках"
     fail=1
   fi
