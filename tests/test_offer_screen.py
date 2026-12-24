@@ -22,7 +22,7 @@ from sniffer.verifier.offer_screen import (
     screen_prompt,
     screen_schema,
 )
-from sniffer.worker.screening import BATCHES_PER_TICK, Screening, screened_fields
+from sniffer.worker.screening import BATCHES_PER_TICK, BOARD, Screening, screened_fields
 
 
 def listing(listing_id: int, category: str, title: str, summary: str = "") -> Listing:
@@ -291,3 +291,70 @@ async def test_without_a_broker_key_the_job_sleeps(monkeypatch: Any) -> None:
     catalog = Catalog([listing(1, "motorbike", "Lead")])
 
     assert await Screening(unscreened=catalog.unscreened, apply=catalog.apply).tick() == 0
+
+
+def board_card(listing_id: int, title: str = "Tailg T71 màu Đen") -> Listing:
+    return replace(
+        listing(listing_id, "motorbike", title),
+        source=BOARD,
+        lang="vi",
+        attributes={"power": "electric", "brand": "tailg", "year": 2024},
+    )
+
+
+def test_what_the_seller_chose_on_the_board_beats_the_model() -> None:
+    """Живой случай 24.12.2026: электро Tailg модель приняла за бензиновый скутер 50cc.
+
+    Чужая категория к тому же спрятала бы карточку от `retire_unseen` — снятое с доски
+    осталось бы в выдаче.
+    """
+    verdict = OfferVerdict("offer", "bicycle", "rent_out", "fuel", brand="honda", engine_cc=50)
+
+    fields = screened_fields(board_card(1), verdict)
+
+    assert fields["keep"] is True
+    assert (fields["category"], fields["deal_type"]) == ("motorbike", "sell")
+    assert fields["attributes"]["power"] == "electric"
+    assert fields["attributes"]["brand"] == "tailg"
+    assert fields["attributes"]["year"] == 2024
+
+
+def test_a_board_card_that_sells_no_bike_goes_out_of_the_catalog() -> None:
+    fields = screened_fields(board_card(1), OfferVerdict("junk", "other", "sell", "unknown"))
+
+    assert fields["keep"] is False
+
+
+async def test_a_board_refusal_keeps_its_cards_and_does_not_stop_telegram() -> None:
+    now = [0.0]
+    boards = Catalog([board_card(1)])
+    board_broker = Broker(BrokerCapError(zero_cap=True), {"verdicts": [row(1)]})
+    board = Screening(
+        BOARD,
+        batches=1,
+        broker=board_broker,
+        unscreened=boards.unscreened,
+        apply=boards.apply,
+        clock=lambda: now[0],
+    )
+    chats = Catalog([listing(2, "motorbike", "Lead")])
+    telegram = job(Broker({"verdicts": [row(1)]}), chats, now)
+
+    assert await board.tick() == 0
+    assert boards.applied == {}, "отказ — не вердикт"
+    assert await telegram.tick() == 1, "пауза доски Telegram не касается"
+    assert await board.tick() == 0, "пауза — модель не зовём"
+    now[0] += 601
+    assert await board.tick() == 1
+
+
+async def test_the_board_takes_one_batch_per_pass() -> None:
+    boards = Catalog([board_card(n) for n in range(1, SCREEN_BATCH * 2 + 1)])
+    answer = {"verdicts": [row(n) for n in range(1, SCREEN_BATCH + 1)]}
+    broker = Broker(answer, answer)
+    board = Screening(
+        BOARD, batches=1, broker=broker, unscreened=boards.unscreened, apply=boards.apply
+    )
+
+    assert await board.tick() == SCREEN_BATCH
+    assert len(broker.prompts) == 1

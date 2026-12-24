@@ -89,10 +89,22 @@ async def test_the_worker_loop_runs_the_sweep_and_counts_its_work() -> None:
     from sniffer.worker import __main__ as worker
 
     steps = {name: Step(index) for index, name in enumerate(["a", "b", "c", "d", "e", "f"], 1)}
-    sweep = Step(1000)
+    board, sweep = Step(500), Step(1000)
 
     tick: Any = worker._tick  # шаги — подставные, сигнатура их не знает
-    total = await tick(*steps.values(), sweep)
+    total = await tick(*steps.values(), board, sweep)
 
     assert sweep.called == 1
+    assert board.called == 0, "Telegram ещё есть что читать — доска ждёт"
     assert total == sum(step.work for step in steps.values()) + 1000, "работа уборки не учтена"
+
+
+async def test_the_board_is_read_only_when_telegram_has_nothing() -> None:
+    from sniffer.worker import __main__ as worker
+
+    idle = [Step(0) for _ in range(6)]
+    board, sweep = Step(8), Step(0)
+
+    tick: Any = worker._tick
+    assert await tick(*idle, board, sweep) == 8, "работа доски держит цикл без паузы"
+    assert board.called == 1

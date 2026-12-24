@@ -197,7 +197,7 @@ async def test_a_card_from_a_board_never_waits_for_the_model(db_session: AsyncSe
         after_id=card.id - 1, verdict_before=_now() - timedelta(minutes=5)
     )
 
-    assert found is None, "Chotot проверкой не читается: ждать нечего"
+    assert found is None, "слежение вердикта по доске не ждёт: новое уходит сразу"
 
 
 # ── журнал показов: слежение пишет, не считаясь в потолок ─────────────────────────────────

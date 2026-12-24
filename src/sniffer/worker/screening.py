@@ -1,4 +1,4 @@
-"""Задача воркера: каждую карточку Telegram-архива читает модель.
+"""Задача воркера: каждую карточку Telegram-архива и доски Chotot читает модель.
 
 Карточка появляется сразу после бесплатного гейта — поиск не ждёт модели
 (`pipeline/archive.py`: «LLM не обязателен для появления карточки»). Следом эта
@@ -10,6 +10,10 @@
 Накопленное до 18.09.2026 чистится той же задачей: у него `screened_at` пуст,
 и оно встаёт в очередь за свежим. Отдельной разовой чистки нет — второй код
 для той же работы разъехался бы с первым.
+
+Доска — второй экземпляр той же задачи (решение владельца 24.12.2026): своя очередь и
+своя пауза, поэтому её отказ не останавливает Telegram. Воркер зовёт его, только когда
+Telegram за этот проход ничего не дал (`worker/__main__.py`).
 
 Отказ брокера — не авария. Дневной лимит проекта останавливает задачу до
 полуночи UTC (ретрай бюджета не создаёт), а при подписке первой — на десять
@@ -23,7 +27,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import structlog
@@ -38,6 +44,7 @@ from sniffer.domain.records import Listing
 from sniffer.pipeline.listing_facts import fact_columns
 from sniffer.search.intake_rules import parse_query
 from sniffer.search.motorbike_models import MOTORBIKE_BRANDS
+from sniffer.sources.chotot_reference import SOURCE_NAME
 from sniffer.verifier.offer_screen import (
     SCREEN_BATCH,
     OfferVerdict,
@@ -48,6 +55,7 @@ from sniffer.verifier.offer_screen import (
 log = structlog.get_logger(__name__)
 
 SOURCE = "telegram_archive"
+BOARD = SOURCE_NAME
 # Пачек за проход: остальные шаги воркера (архив, сопоставление) не должны
 # ждать, пока модель дочитает семь тысяч накопленных карточек.
 BATCHES_PER_TICK = 2
@@ -67,6 +75,15 @@ def screened_fields(listing: Listing, verdict: OfferVerdict) -> dict[str, Any]:
     note = f"{verdict.kind}/{verdict.category}: {verdict.why}"
     if not verdict.is_offer:
         return {"keep": False, "note": note}
+    if listing.source == BOARD:
+        # Раздел, продажу и электро/ДВС продавец выбрал на доске сам: это точнее чтения
+        # текста, а обход доски ищет снятые объявления по той же категории.
+        verdict = replace(
+            verdict,
+            category=listing.category,
+            deal=listing.deal_type,
+            power=str(listing.attributes.get("power", verdict.power)),
+        )
     if verdict.category == listing.category:
         attributes = dict(listing.attributes)
     else:
@@ -126,9 +143,9 @@ Apply = Callable[[int, dict[str, Any]], Awaitable[None]]
 Clock = Callable[[], float]
 
 
-async def _unscreened(limit: int) -> list[Listing]:
+async def _unscreened(source: str, limit: int) -> list[Listing]:
     async with session_scope() as session:
-        return await ListingRepository(session).unscreened(SOURCE, limit=limit)
+        return await ListingRepository(session).unscreened(source, limit=limit)
 
 
 async def _apply(listing_id: int, fields: dict[str, Any]) -> None:
@@ -148,14 +165,17 @@ class Screening:
 
     def __init__(
         self,
+        source: str = SOURCE,
         *,
+        batches: int = BATCHES_PER_TICK,
         broker: StructuredBroker | None = None,
-        unscreened: Unscreened = _unscreened,
+        unscreened: Unscreened | None = None,
         apply: Apply = _apply,
         clock: Clock = time.monotonic,
     ) -> None:
-        self._broker = broker
-        self._unscreened, self._apply, self._clock = unscreened, apply, clock
+        self._source, self._batches, self._broker = source, batches, broker
+        self._unscreened = unscreened or partial(_unscreened, source)
+        self._apply, self._clock = apply, clock
         self._paused_until = 0.0
 
     def _client(self) -> StructuredBroker | None:
@@ -187,7 +207,7 @@ class Screening:
         if broker is None or self._clock() < self._paused_until:
             return 0
         done = 0
-        for _ in range(BATCHES_PER_TICK):
+        for _ in range(self._batches):
             batch = await self._unscreened(SCREEN_BATCH)
             if not batch:
                 break
@@ -218,5 +238,5 @@ class Screening:
             fields = screened_fields(row, verdict)
             dropped += 0 if fields["keep"] else 1
             await self._apply(row.id, fields)
-        log.info("screening.batch", read=len(batch), dropped=dropped)
+        log.info("screening.batch", source=self._source, read=len(batch), dropped=dropped)
         return len(batch)

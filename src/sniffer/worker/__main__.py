@@ -31,7 +31,7 @@ from sniffer.worker.monitor import MonitorAgent
 from sniffer.worker.quota_sweep import ReservationSweep
 from sniffer.worker.recategorize import Recategorize
 from sniffer.worker.retention import Retention
-from sniffer.worker.screening import Screening
+from sniffer.worker.screening import BOARD, Screening
 from sniffer.worker.slot_ledger import LedgerSlots
 from sniffer.worker.stale_cleanup import run_stale_cleanup
 
@@ -102,6 +102,8 @@ async def run(stop: asyncio.Event) -> None:
     expiry = Expiry()
     recategorize = Recategorize()
     screening = Screening()
+    # Одна пачка за проход: новое из Telegram ждёт разбор доски не дольше одной пачки.
+    board_screening = Screening(BOARD, batches=1)
     reservations = ReservationSweep()
     # Две независимые задачи одного процесса: воронка (источники, гашение, ИИ-проверка) и
     # агент слежения. ИИ-проверка держит проход до двух минут на пачку, и в одной цепочке
@@ -116,7 +118,14 @@ async def run(stop: asyncio.Event) -> None:
             lambda: until_stopped(
                 stop,
                 lambda: _tick(
-                    retention, archive, chotot, expiry, recategorize, screening, reservations
+                    retention,
+                    archive,
+                    chotot,
+                    expiry,
+                    recategorize,
+                    screening,
+                    board_screening,
+                    reservations,
                 ),
             ),
             service=NAME,
@@ -137,6 +146,7 @@ async def _tick(
     expiry: Expiry,
     recategorize: Recategorize,
     screening: Screening,
+    board_screening: Screening,
     reservations: ReservationSweep,
 ) -> int:
     """Сколько работы сделали за проход воронки.
@@ -156,7 +166,8 @@ async def _tick(
     # Проверка моделью: слежение не берёт карточку из архива Telegram, пока вердикта нет
     # (`first_unready_id`), — позиция в этой цепочке больше ничего не гарантирует, гарантия
     # теперь данные, а не порядок вызовов.
-    expired += await screening.tick()
+    # Доска — только когда из Telegram читать нечего; её карточек слежение не ждёт.
+    expired += await screening.tick() or await board_screening.tick()
     # Резервы показов снимаются независимо от воронки: это не карточки, а слоты квоты
     # людей, которым сообщение не дошло, и ждать конца воронки им незачем.
     swept = await reservations.tick()
