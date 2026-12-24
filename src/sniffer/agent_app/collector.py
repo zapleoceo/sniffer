@@ -35,6 +35,8 @@ Reply = Callable[[CollectionLease], Awaitable[int]]
 CAP_CODE, ZERO_CAP_CODE = "budget_cap", "zero_budget_cap"
 # Нулевой лимит посреди сбора: модель уже отвечала, такой запуск тратит попытку.
 PARTIAL_ZERO_CAP_CODE = "partial_zero_budget_cap"
+# Освобождение аренды при остановке: с отменой задания брокера (до 5 с) влезает в 10 с Docker.
+RELEASE_TIMEOUT_S = 2.0
 
 
 class Collector:
@@ -59,6 +61,16 @@ class Collector:
         self._capped_until: datetime | None = None
 
     async def tick(self) -> int:
+        held: list[CollectionLease] = []
+        try:
+            return await self._tick(held)
+        except asyncio.CancelledError:
+            for lease in held:
+                await self._release(lease)
+            raise
+
+    async def _tick(self, held: list[CollectionLease]) -> int:
+        """`held` tells the caller which lease a cancelled pass leaves behind."""
         capped = self._capped_until is not None and datetime.now(UTC) < self._capped_until
         async with self._sessions() as session:
             repo = CollectionTaskRepository(session)
@@ -66,6 +78,8 @@ class Collector:
             reply_only = lease is not None
             if lease is None and not capped:
                 lease = await repo.claim(lease_seconds=90, max_run_seconds=180)
+            if lease is not None:
+                held.append(lease)
             await session.commit()
         if lease is None:
             return 0
@@ -83,9 +97,6 @@ class Collector:
             async with self._sessions() as session:
                 await CollectionTaskRepository(session).complete(lease.id, lease.token, result)
                 await session.commit()
-        except asyncio.CancelledError:
-            # Shutdown never finishes an unknown outcome. Lease recovery owns retry.
-            raise
         except Exception as exc:
             unavailable = _scenario_unavailable(exc)
             if unavailable is not None:
@@ -113,6 +124,20 @@ class Collector:
                     )
             await self._fail(lease, error_code, delay=delay)
         return 1
+
+    async def _release(self, lease: CollectionLease) -> None:
+        """Without this the first pass after a restart still sees the 90 s lease and the task
+        waits for the next hourly one. An unreleased lease expires as before."""
+        try:
+            async with asyncio.timeout(RELEASE_TIMEOUT_S), self._sessions() as session:
+                await CollectionTaskRepository(session).release(lease.id, lease.token)
+                await session.commit()
+        except LeaseLost:
+            log.info("collector.lease_lost", task_id=lease.id)
+        except Exception as exc:
+            log.warning("collector.release_failed", task_id=lease.id, kind=type(exc).__name__)
+        else:
+            log.info("collector.lease_released", task_id=lease.id)
 
     async def _fail(self, lease: CollectionLease, error_code: str, *, delay: int) -> None:
         async with self._sessions() as session:

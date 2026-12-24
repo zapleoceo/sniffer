@@ -32,6 +32,7 @@ from sniffer.notifier.digest import SEPARATOR, header, split
 from sniffer.notifier.outcome import THREAD_GONE, Failure, classify
 from sniffer.notifier.policy import MAX_ATTEMPTS, Action, Policy, Verdict, decide
 from sniffer.notifier.ports import Scope, Work, work_scope
+from sniffer.runtime.service import sleep_or_stop
 
 log = structlog.get_logger(__name__)
 
@@ -107,7 +108,11 @@ class Delivery:
         # сотрёт паузу, и первый же запрос получит новый 429 с новым сроком.
         self._paused_until: datetime | None = None
 
-    async def tick(self, *, now: datetime | None = None) -> int:
+    async def tick(self, *, now: datetime | None = None, stop: asyncio.Event | None = None) -> int:
+        """`stop` проверяется перед каждым сообщением: начатое доводится до записи в
+        очередь, остальные ждут следующего запуска. Полная пачка с паузами длиннее десяти
+        секунд, а SIGKILL между ответом Telegram и записью повторил бы сообщение клиенту.
+        """
         if self._paused_until is not None and self._clock() < self._paused_until:
             return 0
         moment = now or self._clock()
@@ -129,12 +134,21 @@ class Delivery:
             if called:
                 # Пауза нужна между обращениями к Bot API. Строка, которую успела
                 # забрать другая копия, к Telegram не ходила, и ждать после неё незачем.
-                await asyncio.sleep(self._pause_s)
+                await self._pause(stop)
+            if stop is not None and stop.is_set():
+                log.info("notifier.stopped_between_messages", sent=sent)
+                break
             step = await self._deliver(unit, moment=moment)
             sent, called = sent + step.sent, step.called
             if step.halt:
                 break
         return sent
+
+    async def _pause(self, stop: asyncio.Event | None) -> None:
+        if stop is None:
+            await asyncio.sleep(self._pause_s)
+        else:
+            await sleep_or_stop(stop, self._pause_s)
 
     async def _deliver(self, unit: Unit, *, moment: datetime) -> Step:
         async with self._scope() as work:

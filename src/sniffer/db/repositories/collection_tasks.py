@@ -357,6 +357,21 @@ class CollectionTaskRepository(Repository):
             {"id": task_id, "error": error_code, "retry": retry_seconds},
         )
 
+    async def release(self, task_id: int, lease_token: str) -> None:
+        """A stopped run: runnable again at once, its attempt stays counted.
+
+        `error_code` is kept, so an answer-only recovery resumes as one.
+        """
+        await self.require_lease(task_id, lease_token)
+        await self._session.execute(
+            text("""
+            UPDATE collection_tasks SET status='pending',run_after=clock_timestamp(),
+                lease_token=NULL,lease_until=NULL,deadline_at=NULL
+            WHERE id=:id
+        """),
+            {"id": task_id},
+        )
+
     async def release_after_reply(
         self,
         task_id: int,

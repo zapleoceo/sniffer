@@ -16,8 +16,11 @@ from typing import Any
 
 import pytest
 
+from sniffer.config import Settings
 from sniffer.db.repositories.delivery import DeliveryRepository
 from sniffer.db.repositories.users import UserRepository
+from sniffer.notifier import __main__ as entrypoint
+from sniffer.notifier import catalog_watches
 from sniffer.notifier.delivery import MAX_ATTEMPTS, Delivery, render
 from sniffer.notifier.policy import Policy, backoff
 from sniffer.notifier.ports import Queue, Users
@@ -221,6 +224,69 @@ async def test_a_pause_separates_two_requests_to_telegram(monkeypatch: pytest.Mo
     await Delivery(telegram, pause_s=2.5, clock=clock, scope=store.scope).tick()
 
     assert pauses == [2.5, 2.5], "между тремя сообщениями две паузы, не три и не ноль"
+
+
+async def test_a_stop_finishes_the_started_message_and_leaves_the_rest() -> None:
+    store = Store([Row(n, user_id=n, recipient_id=n + 35) for n in range(1, 21)])
+    clock, stop = Clock(), asyncio.Event()
+    telegram = Telegram(store, clock)
+
+    async def send(user_id: int, text: str) -> None:
+        if len(telegram.texts) == 1:
+            stop.set()  # остановка пришла, пока второе сообщение у Telegram
+        await telegram(user_id, text)
+
+    delivery = Delivery(send, pause_s=0.0, clock=clock, scope=store.scope)
+    assert await delivery.tick(stop=stop) == 2
+
+    statuses = [store.row(n).status for n in range(1, 21)]
+    assert statuses == ["sent"] * 2 + ["pending"] * 18
+    assert store.events[-1] == "commit", "начатая отправка записана"
+
+    again, second = deliver(store, clock)
+    assert await again.tick() == 18
+    assert not set(second.recipients) & set(telegram.recipients), "никому не ушло дважды"
+
+
+async def test_a_stop_cuts_the_pause_between_messages() -> None:
+    store = Store([Row(1), Row(2, user_id=8, recipient_id=43)])
+    clock, stop = Clock(), asyncio.Event()
+    telegram, first = Telegram(store, clock), asyncio.Event()
+
+    async def send(user_id: int, text: str) -> None:
+        await telegram(user_id, text)
+        first.set()
+
+    delivery = Delivery(send, pause_s=30, clock=clock, scope=store.scope)
+    passing = asyncio.create_task(delivery.tick(stop=stop))
+    await first.wait()
+    stop.set()
+    assert await asyncio.wait_for(passing, timeout=2) == 1
+    assert [store.row(1).status, store.row(2).status] == ["sent", "pending"]
+
+
+async def test_the_notifier_passes_its_stop_on_and_skips_the_second_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop, watched = asyncio.Event(), []
+
+    class Stopping:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        async def tick(self, *, stop: asyncio.Event | None = None) -> int:
+            assert stop is not None
+            stop.set()
+            return 1
+
+    async def watch(_send: object) -> bool:
+        watched.append(1)
+        return True
+
+    monkeypatch.setattr(entrypoint, "get_settings", lambda: Settings(bot_token="123:AA"))
+    monkeypatch.setattr(entrypoint, "Delivery", Stopping)
+    monkeypatch.setattr(catalog_watches, "tick", watch)
+    await asyncio.wait_for(entrypoint.run(stop), timeout=5)
+    assert watched == []
 
 
 # ── разметка ────────────────────────────────────────────────────────────────

@@ -100,6 +100,40 @@ async def test_restart_reclaims_and_fences_old_worker(db_session: AsyncSession) 
     assert (await repo.status_for(1, 1, 1))[0]["status"] == "done"
 
 
+async def test_a_released_run_is_claimed_at_once_and_fenced(db_session: AsyncSession) -> None:
+    repo = CollectionTaskRepository(db_session)
+    task = await enqueue(repo)
+    old = await repo.claim()
+    assert old is not None
+    await db_session.commit()
+    assert await repo.claim() is None, "живая аренда: первый проход после рестарта её не видел"
+    await repo.release(task, old.token)
+    await db_session.commit()
+    current = await repo.claim()
+    assert current is not None and current.id == task
+    assert current.attempts == 2, "прерванный запуск остаётся потраченной попыткой"
+    with pytest.raises(LeaseLost):
+        await repo.release(task, old.token)
+
+
+async def test_a_released_answer_recovery_stays_an_answer_recovery(
+    db_session: AsyncSession,
+) -> None:
+    repo = CollectionTaskRepository(db_session)
+    task, _user, _request = await _subscribed(db_session, 116002, "release")
+    lease = await repo.claim()
+    assert lease is not None
+    await repo.fail(task, lease.token, "reply_failed_collection_failed", retry_seconds=1)
+    await db_session.execute(
+        update(CollectionTask).values(run_after=datetime.now(UTC) - timedelta(seconds=1))
+    )
+    reply = await repo.claim_reply()
+    assert reply is not None
+    await repo.release(task, reply.token)
+    again = await repo.claim_reply()
+    assert again is not None and again.id == task and again.attempts == 1
+
+
 async def test_final_crashed_attempt_is_retired(db_session: AsyncSession) -> None:
     repo = CollectionTaskRepository(db_session)
     task = await repo.enqueue(
