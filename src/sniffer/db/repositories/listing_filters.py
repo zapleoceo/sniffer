@@ -17,14 +17,14 @@ from sqlalchemy import cast as sql_cast
 
 from sniffer.db.models import Listing, RawMessage
 from sniffer.domain.districts import PLACE_BY_SLUG
-from sniffer.domain.passport import Category, Currency
-from sniffer.domain.public_catalog import Filters
-from sniffer.search.motorbike_models import (
+from sniffer.domain.motorbike_models import (
     BODY_ELECTRIC,
     MODEL_SLUGS,
     MOTORBIKE_MODELS,
     TRANSMISSION_BY_BODY,
 )
+from sniffer.domain.passport import Category, Currency
+from sniffer.domain.public_catalog import Filters
 
 BOOL_FIELDS = ("furnished", "balcony")
 # attribute -> (stored text that counts as a number, lowest and highest plausible value).
