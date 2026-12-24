@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 
-from sqlalchemy import Table, literal, select, update
+from sqlalchemy import Table, and_, case, literal, null, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from sniffer.db import models
 from sniffer.db.repositories.base import Repository
 from sniffer.domain.catalog import CatalogObservation
+from sniffer.domain.listing_state import REASON_SCREEN
 
 
 class CatalogListingProjectionRepository(Repository):
@@ -50,10 +51,22 @@ class CatalogListingProjectionRepository(Repository):
         }
         table = cast(Table, models.Listing.__table__)
         statement = insert(table).values(**values)
+        fresh = statement.excluded
+        replaced: dict[str, Any] = {key: fresh[key] for key in values if key != "raw_message_id"}
+        # Повторный сбор того же текста не отменяет вердикт ИИ-проверки; новый текст
+        # читается заново — то же правило, что у `ListingRepository.refresh`.
+        same_text = and_(table.c.title == fresh.title, table.c.summary == fresh.summary)
+        rejected = and_(
+            same_text,
+            table.c.screened_at.is_not(None),
+            table.c.is_active.is_(False),
+            table.c.deactivated_reason == REASON_SCREEN,
+        )
+        replaced["is_active"] = case((rejected, False), else_=fresh.is_active)
+        replaced["screened_at"] = case((same_text, table.c.screened_at), else_=null())
         projected = await self._session.scalar(
             statement.on_conflict_do_update(
-                index_elements=["source", "external_id"],
-                set_={key: statement.excluded[key] for key in values if key != "raw_message_id"},
+                index_elements=["source", "external_id"], set_=replaced
             ).returning(table.c.id)
         )
         if projected is None:

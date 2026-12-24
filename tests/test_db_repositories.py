@@ -1802,6 +1802,34 @@ async def test_screening_reads_fresh_first_and_applies_the_verdict(
     assert bike.id in {row.id for row in again}, "новый текст — новая проверка"
 
 
+async def test_a_rejected_board_card_is_not_brought_back_by_the_next_sweep(
+    db_session: AsyncSession,
+) -> None:
+    """Обход доски приносит то же объявление каждые полчаса: вердикт держится."""
+    repo = ListingRepository(db_session)
+    for ext, age in (("c-old", 2), ("c-new", 1)):
+        await repo.upsert_external(
+            _catalog_card(ext, source="chotot", posted_at=NOW - timedelta(days=age))
+        )
+    await repo.upsert_external(_catalog_card("-100:1", posted_at=NOW))
+    await db_session.commit()
+
+    queue = await repo.unscreened("chotot", limit=10)
+    assert [row.external_id for row in queue] == ["c-new", "c-old"], "свежие первыми, без Telegram"
+    rejected = queue[0]
+    assert rejected.id is not None
+    await repo.apply_screen(rejected.id, keep=False, note="junk/other: запчасти")
+    await db_session.commit()
+
+    again = _catalog_card("c-new", source="chotot", posted_at=NOW)
+    assert await repo.upsert_external(again) is False
+    await db_session.commit()
+
+    after = await repo.get(rejected.id)
+    assert after is not None and after.is_active is False
+    assert [row.external_id for row in await repo.unscreened("chotot", limit=10)] == ["c-old"]
+
+
 async def test_liveness_refs_follow_the_cursor_and_the_cursor_is_stored(
     db_session: AsyncSession,
 ) -> None:

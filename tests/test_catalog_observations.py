@@ -20,6 +20,7 @@ from sniffer.db.repositories.catalog_observations import (
     CatalogRejected,
 )
 from sniffer.db.repositories.collection_tasks import CollectionTaskRepository, LeaseLost
+from sniffer.db.repositories.listings import ListingRepository
 from sniffer.domain.catalog import CatalogFacts, CatalogObservation, Evidence
 from sniffer.domain.passport import Category
 
@@ -370,3 +371,28 @@ async def test_stale_future_and_removed_records_are_not_served(db_session: Async
     identifier = await repo.stage(task_id, lease.token, removed)
     assert await repo.publish(task_id, lease.token, identifier)
     assert await repo.search(city="nha_trang", category="motorbike") == []
+
+
+async def test_a_new_collection_keeps_the_screening_verdict_until_the_text_changes(
+    db_session: AsyncSession,
+) -> None:
+    async def card() -> models.Listing:
+        await db_session.commit()
+        query = select(models.Listing).execution_options(populate_existing=True)
+        found = await db_session.scalar(query)
+        assert found is not None
+        return found
+
+    projection = CatalogListingProjectionRepository(db_session)
+    first = observation()
+    listing_id = await projection.project(None, first)  # type: ignore[arg-type]
+    await ListingRepository(db_session).apply_screen(listing_id, keep=False, note="junk/other")
+    assert (await card()).is_active is False
+
+    await projection.project(None, first)  # type: ignore[arg-type]
+    same = await card()
+    assert same.is_active is False and same.screened_at is not None, "тот же текст — тот же вердикт"
+
+    await projection.project(None, observation(price=200))  # type: ignore[arg-type]
+    changed = await card()
+    assert changed.is_active is True and changed.screened_at is None, "новый текст читается заново"
