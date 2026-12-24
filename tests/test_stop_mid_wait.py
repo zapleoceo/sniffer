@@ -118,7 +118,9 @@ async def test_the_worker_stops_mid_wait_and_leaves_no_job_behind(
     ):
         monkeypatch.setattr(worker_main, name, lambda: idle)
     monkeypatch.setattr(worker_main, "build_monitor", lambda: idle)
-    monkeypatch.setattr(worker_main, "Screening", lambda: screening)
+    monkeypatch.setattr(
+        worker_main, "Screening", lambda *source, **_kwargs: idle if source else screening
+    )
 
     stop = asyncio.Event()
     running = asyncio.create_task(worker_main.run(stop))

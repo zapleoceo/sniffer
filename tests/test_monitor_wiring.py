@@ -51,7 +51,7 @@ def _blank(monkeypatch: pytest.MonkeyPatch, agent: FakeAgent, recorder: Recorder
         "Screening",
         "ReservationSweep",
     ):
-        monkeypatch.setattr(worker_main, name, lambda: object())
+        monkeypatch.setattr(worker_main, name, lambda *_args, **_kwargs: object())
     monkeypatch.setattr(worker_main, "build_monitor", lambda: agent)
     monkeypatch.setattr(worker_main, "idle_loop", recorder)
 
