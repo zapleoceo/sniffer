@@ -19,6 +19,7 @@ import pytest
 
 from sniffer.db.repositories.monitors import BrokenSubscription, DueSubscriptions
 from sniffer.domain.monitoring import Overflow
+from sniffer.domain.near_copy import Offer
 from sniffer.domain.passport import Budget, Category, Currency, Intent, Passport
 from sniffer.domain.records import Listing, MatchFilter, StoredPassport, SubscriptionState
 
@@ -214,7 +215,8 @@ class FakeDelivery:
     used_since_args: list[datetime] = field(default_factory=list)
     notices: list[dict[str, Any]] = field(default_factory=list)
     bumped: list[int] = field(default_factory=list)
-    shown: list[str] = field(default_factory=list)
+    shown: list[Offer] = field(default_factory=list)
+    locked: list[int] = field(default_factory=list)
 
     async def enqueue_notice(self, **kwargs: Any) -> None:
         self.notices.append(kwargs)
@@ -227,7 +229,11 @@ class FakeDelivery:
         self.used_since_args.append(since)
         return self.used
 
-    async def shown_texts(self, subscription_id: int, *, since: datetime) -> list[str]:
+    async def lock_recipient(self, user_id: int) -> None:
+        self.locked.append(user_id)
+
+    async def shown_offers(self, user_id: int, *, since: datetime) -> list[Offer]:
+        assert user_id in self.locked, "показанное читают только под замком клиента"
         return list(self.shown)
 
     async def enqueue(self, **kwargs: Any) -> bool:

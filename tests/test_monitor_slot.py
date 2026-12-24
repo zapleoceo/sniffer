@@ -12,11 +12,13 @@ from typing import Any
 import pytest
 
 from sniffer.domain.monitoring import OVERFLOW_KIND, Overflow, local_day_start
+from sniffer.domain.near_copy import Offer
 from sniffer.domain.quota import Channel
 from sniffer.domain.records import Listing, StoredPassport
 from sniffer.worker.monitor import MonitorAgent
 from sniffer.worker.monitor_scope import OVERFLOW_DELAY
 from tests.monitor_support import NOW, World, install, listing, passport, subscription
+from tests.test_near_copy import BOARD, BOARD_REPRINT, CHAT_REPRINT
 
 # 19:00 по Вьетнаму: не тихие часы, сутки 2026-10-03.
 TODAY = date(2026, 10, 3)
@@ -26,6 +28,17 @@ PAID = NOW + timedelta(days=3)
 
 def many(count: int, first: int = 1) -> list[Listing]:
     return [listing(first + index) for index in range(count)]
+
+
+def _card_of(number: int, offer: Offer) -> Listing:
+    return listing(
+        number,
+        title=offer.title,
+        summary=offer.summary,
+        price_amount=offer.amount,
+        price_currency=offer.currency,
+        attributes=dict(offer.attributes),
+    )
 
 
 def queued_ids(world: World) -> list[int]:
@@ -139,6 +152,22 @@ async def test_a_card_the_client_already_saw_neither_comes_again_nor_takes_room(
     await MonitorAgent().tick(now=NOW)
 
     assert queued_ids(world) == [2, 3], "четвёртая уже показана, потолок достался остальным"
+
+
+async def test_a_reprint_of_a_shown_offer_is_not_sent_and_the_cursor_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """24.12.2026: объявление доски и его перепечатка в чате ушли одной подписке обе."""
+    reprint = _card_of(1, BOARD_REPRINT)
+    another = _card_of(2, CHAT_REPRINT)
+    world = install(monkeypatch, subscriptions=[subscription()], page=[reprint, another])
+    world.delivery.shown = [BOARD]
+
+    assert await MonitorAgent().tick(now=NOW) == 1
+
+    assert queued_ids(world) == [2]
+    assert world.delivery.locked == [101], "отбор идёт под замком клиента"
+    assert world.delivery.advanced == [(1, 2)]
 
 
 async def test_delivered_cards_go_to_the_ledger_without_spending_the_cap(
