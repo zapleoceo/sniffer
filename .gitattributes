@@ -3,6 +3,7 @@
 # сообщению это не диагностируется — поэтому перевод строки фиксируем здесь, а
 # не надеемся на настройки git у разработчика.
 *.sh    text eol=lf
+scripts/hooks/* text eol=lf
 *.yml   text eol=lf
 *.yaml  text eol=lf
 *.sql   text eol=lf

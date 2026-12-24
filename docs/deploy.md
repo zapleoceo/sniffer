@@ -488,9 +488,29 @@ ssh -i ~/.ssh/sniffer_deploy -p 9617 root@195.201.31.49 'echo ok && docker compo
 контейнерами, а не машиной. Не сделано; когда будет — меняется только секрет
 `SSH_USER` и владелец каталога.
 
+## Проверка перед отправкой
+
+Включается один раз на репозиторий и действует во всех его worktree:
+
+```bash
+git config core.hooksPath scripts/hooks
+```
+
+`scripts/hooks/pre-push` запускает `scripts/preflight.sh` на отправляемом коммите (если рабочая копия отличается,
+на его временной копии) и останавливает отправку при ошибке:
+
+- гейты CI: `ci_gate_docs.sh`, `ci_gate_secrets.sh`, `ruff check`, `ruff format --check`, `mypy`;
+- затем `scripts/affected_tests.py`: тесты, которые импортируют изменённые модули, самые связанные первыми, по одному
+  файлу, до первого падения и не дольше 50 секунд (`PREFLIGHT_TEST_LIMIT`). Тест, который так же падает на базовом
+  коммите, отправку не держит.
+
+Не хватило времени или нужна живая база — хук печатает `НЕ ПРОВЕРЕНО` и пропускает отправку, итог даёт CI.
+Теги, удаление веток, коммиты из `origin/master` и ветки `release/*` проверку не запускают. uv и окружение по
+`uv.lock` лежат в `~/.cache/sniffer-ci`, первый запуск занимает около минуты.
+
 ## 5. Как идёт деплой
 
-Пуш в любую ветку → `quality`. Merge в `master` → `docs-gate` + `quality` →
+Pull request → `quality`, один прогон на коммит. Merge в `master` → `docs-gate` + `quality` →
 `deploy`. Файлы: `.github/workflows/quality.yml`,
 `.github/workflows/deploy.yml`, `infra/deploy.sh`.
 
