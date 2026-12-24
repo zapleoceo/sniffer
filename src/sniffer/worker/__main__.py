@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Sequence
 import structlog
 
 from sniffer.config import Settings, get_settings
-from sniffer.runtime.service import Service, idle_loop, run_service
+from sniffer.runtime.service import Service, idle_loop, run_service, until_stopped
 from sniffer.search.currency import usd_vnd_rate
 from sniffer.worker.archive import ArchivePipeline
 from sniffer.worker.chotot_sync import ChototSync
@@ -107,17 +107,23 @@ async def run(stop: asyncio.Event) -> None:
     # агент слежения. ИИ-проверка держит проход до двух минут на пачку, и в одной цепочке
     # `await` она задерживала бы слежение; сбой одного, в свою очередь, не должен
     # останавливать другого.
+    # Остановка снимает оба прохода на месте: пачка ждёт модель дольше десяти секунд, которые
+    # даёт Docker, а убитый процесс бросал бы у брокера живое задание. Терять нечего: каждый
+    # шаг пишет своей транзакцией, непрочитанное остаётся в очереди.
     await asyncio.gather(
         idle_loop(
             stop,
-            lambda: _tick(
-                retention, archive, chotot, expiry, recategorize, screening, reservations
+            lambda: until_stopped(
+                stop,
+                lambda: _tick(
+                    retention, archive, chotot, expiry, recategorize, screening, reservations
+                ),
             ),
             service=NAME,
         ),
         idle_loop(
             stop,
-            lambda: guarded(monitor.tick, name="monitor"),
+            lambda: until_stopped(stop, lambda: guarded(monitor.tick, name="monitor")),
             service="monitor",
             poll_interval_s=MONITOR_POLL_S,
         ),

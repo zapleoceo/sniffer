@@ -26,7 +26,7 @@ from sniffer.db.repositories.collection_tasks import (
     LeaseLost,
 )
 from sniffer.domain.scenarios import ScenarioUnavailable
-from sniffer.runtime.service import Service, run_service, sleep_or_stop
+from sniffer.runtime.service import Service, run_service, sleep_or_stop, until_stopped
 
 log = structlog.get_logger(__name__)
 Process = Callable[[CollectionLease], Awaitable[dict[str, int]]]
@@ -235,7 +235,7 @@ async def run(stop: asyncio.Event) -> None:
         started = time.monotonic()
         # Each hourly pass has a hard finite task budget; no hot-loop on retries.
         for _ in range(10):
-            if stop.is_set() or not await collector.tick():
+            if stop.is_set() or not await until_stopped(stop, collector.tick):
                 break
         remaining = get_settings().agent_collector_interval_s - (time.monotonic() - started)
         await sleep_or_stop(stop, max(0, remaining))

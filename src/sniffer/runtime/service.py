@@ -10,7 +10,9 @@
 «сломан» — и в логе, и в `docker ps`.
 
 **SIGTERM — это просьба, а не убийство.** `docker compose stop` даёт десять
-секунд; процесс, который их не использует, теряет незавершённый апдейт.
+секунд; процесс, который их не использует, теряет незавершённый апдейт. Проход,
+который может ждать дольше (ответ модели), заворачивают в `until_stopped`:
+остановка снимает его, а не ждёт.
 
 **Холостой цикл молчит.** Воркеру нечего делать почти всё время, и если он
 скажет об этом на каждой итерации, лог станет бесполезен, а `max-size: 10m` из
@@ -20,7 +22,10 @@ compose открутится за час.
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import signal
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -62,6 +67,21 @@ def run_service(service: Service) -> None:
     except KeyboardInterrupt:
         # Ctrl+C при локальном запуске — не авария, трейсбек тут только мешает.
         log.info("service.interrupted", service=service.name)
+    _exit_now()
+
+
+def _exit_now() -> None:
+    """Выйти, не разбирая интерпретатор.
+
+    Работа к этому моменту закончена и всё закрыто. Обычный выход ещё обходит и
+    освобождает каждый объект, а у процессов с aiogram до 150 МБ кучи лежит в свопе
+    (замер 24.12.2026): страницы читаются с диска только ради освобождения, и
+    простаивающий нотифаер выходил 8-10 секунд, иногда до SIGKILL.
+    """
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 async def _bootstrap(service: Service) -> None:
@@ -128,6 +148,28 @@ async def idle_loop(
 
         if await sleep_or_stop(stop, poll_interval_s):
             break
+
+
+async def until_stopped(stop: asyncio.Event, tick: Tick) -> int:
+    """Проход, который остановка снимает, а не дожидается.
+
+    Годится только для прохода, который можно оборвать в любой точке: незакрытая
+    транзакция откатывается, работа остаётся в очереди. Снятый проход получает
+    `CancelledError` и успевает прибрать за собой (отменить задание брокера).
+    """
+    work = asyncio.ensure_future(tick())
+    stopping = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({work, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        if work.done():
+            return work.result()
+    finally:
+        stopping.cancel()
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    log.info("service.tick_interrupted")
+    return 0
 
 
 async def sleep_or_stop(stop: asyncio.Event, seconds: float) -> bool:
