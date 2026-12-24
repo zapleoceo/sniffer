@@ -10,13 +10,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from sniffer.db import models
 from sniffer.db.repositories import (
@@ -450,3 +452,87 @@ async def test_ranked_slots_follow_priority_before_id(db_session: AsyncSession) 
     ranked = await MonitorRepository(db_session).ranked_slots([user_id], now=now)
 
     assert ranked == {user_id: [newer.id, older]}, "перенос слота меняет priority, а не id"
+
+
+# ── показанное клиенту: отсев копий по содержанию ─────────────────────────────────────────
+
+
+async def _queue(session: AsyncSession, user_id: int, sub_id: int, card: Listing) -> bool:
+    assert card.id is not None
+    return await DeliveryRepository(session).enqueue(
+        subscription_id=sub_id,
+        user_id=user_id,
+        listing_id=card.id,
+        score=0.9,
+        payload={"price_amount": "10800000.00", "price_currency": "VND"},
+        now=_now(),
+    )
+
+
+async def test_shown_offers_cover_all_slots_and_keep_the_price_the_client_saw(
+    db_session: AsyncSession,
+) -> None:
+    user_id, first = await _slot(db_session, 9321)
+    second = models.Subscription(user_id=user_id, passport_root=await _root(db_session, user_id))
+    db_session.add(second)
+    await db_session.flush()
+    stranger, foreign = await _slot(db_session, 9322)
+    mine, sibling, cancelled, other = [
+        await _card(db_session, number, year=2017) for number in range(9323, 9327)
+    ]
+    await _queue(db_session, user_id, first, mine)
+    await _queue(db_session, user_id, second.id, sibling)
+    await _queue(db_session, user_id, first, cancelled)
+    await _queue(db_session, stranger, foreign, other)
+    unsent = select(models.Notification.id).where(models.Notification.listing_id == cancelled.id)
+    await db_session.execute(
+        update(models.Outbox)
+        .where(models.Outbox.notification_id.in_(unsent))
+        .values(status="cancelled")
+        .execution_options(synchronize_session=False)
+    )
+    # Каталог обновил цену после отправки: клиент её не видел.
+    await db_session.execute(
+        update(models.Listing)
+        .where(models.Listing.id == mine.id)
+        .values(price_amount=Decimal(9_000_000))
+        .execution_options(synchronize_session=False)
+    )
+    await db_session.commit()
+
+    shown = await DeliveryRepository(db_session).shown_offers(
+        user_id, since=_now() - timedelta(days=7)
+    )
+
+    assert {offer.title for offer in shown} == {mine.title, sibling.title}
+    assert {(offer.amount, offer.currency) for offer in shown} == {(Decimal(10_800_000), "VND")}
+    assert all(offer.attributes == {"year": 2017} for offer in shown)
+
+
+async def test_two_passes_of_one_client_do_not_both_see_an_empty_history(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """Две копии воркера взяли разные слоты клиента: вторая ждёт и видит показанное первой."""
+    user_id, first = await _slot(db_session, 9331)
+    second = models.Subscription(user_id=user_id, passport_root=await _root(db_session, user_id))
+    db_session.add(second)
+    await db_session.flush()
+    second_id = second.id
+    cards = [await _card(db_session, number) for number in (9332, 9333)]
+    await db_session.commit()
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    async def one_pass(sub_id: int, card: Listing) -> bool:
+        async with sessions() as session:
+            delivery = DeliveryRepository(session)
+            await delivery.lock_recipient(user_id)
+            if await delivery.shown_offers(user_id, since=_now() - timedelta(days=7)):
+                return False
+            await asyncio.sleep(0.2)
+            queued = await _queue(session, user_id, sub_id, card)
+            await session.commit()
+            return queued
+
+    results = await asyncio.gather(one_pass(first, cards[0]), one_pass(second_id, cards[1]))
+
+    assert sorted(results) == [False, True]

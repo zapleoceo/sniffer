@@ -13,7 +13,8 @@
    затем жёсткие условия подписки, если они заданы (`subscriptions.hard_filter`).
 4. Дедуп с журналом показов: уже показанное клиенту в этом периоде (диалог, другой слот)
    не приходит второй раз и места в потолке не занимает. Перепост с мелкой правкой текста
-   (другая карточка, тот же дом) отсеивается по тексту за неделю (`domain.near_copy`).
+   (другая карточка, тот же дом) и перепечатка агрегатора отсеиваются по содержанию за
+   неделю, по всем слотам клиента (`domain.near_copy`).
 5. Потолок слота за вьетнамские сутки: под него берутся НОВЕЙШИЕ, остальное — счёт «ещё N».
 6. Очередь + журнал показов (`channel='monitor'`, в потолок периода не входит) + курсор.
 """
@@ -37,9 +38,9 @@ from sniffer.domain.monitoring import (
     local_day_start,
     pick,
 )
-from sniffer.domain.near_copy import drop_near_copies
+from sniffer.domain.near_copy import Offer, drop_near_copies
 from sniffer.domain.quota import Channel, Claim
-from sniffer.domain.records import SubscriptionState
+from sniffer.domain.records import Listing, SubscriptionState
 from sniffer.matching import filter_for, score, worth_sending
 from sniffer.matching.rules import MONITOR_MAX_AGE
 from sniffer.search.motorbike_models import MODEL_SLUGS
@@ -115,6 +116,8 @@ async def serve_slot(
                 [item.id for item in candidates if item.id], strict, model_slugs=MODEL_SLUGS
             )
             candidates = [item for item in candidates if item.id in passed]
+    if candidates:
+        await stores.delivery.lock_recipient(subscription.user_id)
     shown = await stores.ledger.seen(
         subscription.user_id, [item.id for item in candidates if item.id], moment
     )
@@ -122,8 +125,10 @@ async def serve_slot(
     if fresh:
         fresh = drop_near_copies(
             fresh,
-            [f"{item.title}\n{item.summary}" for item in fresh],
-            await stores.delivery.shown_texts(subscription.id, since=moment - NEAR_COPY_WINDOW),
+            [_offer(item) for item in fresh],
+            await stores.delivery.shown_offers(
+                subscription.user_id, since=moment - NEAR_COPY_WINDOW
+            ),
         )
     used = await stores.delivery.used_since(subscription.id, since=local_day_start(moment))
     chosen = pick(fresh, room=subscription.max_per_day - used)
@@ -174,6 +179,16 @@ async def serve_slot(
     if queued:
         log.info("monitor.queued", subscription=subscription.id, queued=len(queued))
     return len(queued)
+
+
+def _offer(listing: Listing) -> Offer:
+    return Offer(
+        listing.title,
+        listing.summary,
+        listing.price_amount,
+        listing.price_currency,
+        listing.attributes,
+    )
 
 
 async def _count_overflow(

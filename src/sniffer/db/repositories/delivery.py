@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, cast
 
 from sqlalchemy import (
@@ -38,6 +40,7 @@ from sniffer.db.repositories.base import Repository
 from sniffer.db.repositories.passports import PassportRepository
 from sniffer.db.repositories.quota import QuotaRepository
 from sniffer.domain.monitoring import OVERFLOW_KIND
+from sniffer.domain.near_copy import Offer
 from sniffer.domain.quota import Channel, Claim, Ticket
 from sniffer.domain.records import OutboxMessage, SubscriptionState
 
@@ -515,17 +518,50 @@ class DeliveryRepository(Repository):
             or 0
         )
 
-    async def shown_texts(self, subscription_id: int, *, since: datetime) -> list[str]:
-        """Тексты карточек, поставленных подписке с этого момента, — для отсева перепостов."""
+    async def lock_recipient(self, user_id: int) -> None:
+        """Одному клиенту карточки отбирает один проход: замок до конца транзакции.
+
+        Строка подписки заперта самим обходом, но слотов у клиента бывает несколько, и две
+        копии воркера могли бы взять разные. Без замка обе прочли бы `shown_offers` до
+        чужого коммита и поставили бы одно объявление дважды.
+        """
+        key = func.hashtextextended(f"monitor-recipient:{user_id}", 0)
+        await self._session.scalar(func.pg_advisory_xact_lock(key))
+
+    async def shown_offers(self, user_id: int, *, since: datetime) -> list[Offer]:
+        """Что поставлено клиенту с этого момента во всех его слотах, — для отсева копий.
+
+        Цена — из отправленного сообщения, а не из карточки: каталог мог обновить её
+        позже, и копия с новой ценой для клиента всё ещё новость. Отменённое и
+        неотправленное клиент не видел, поэтому оно копию не отсеивает.
+        """
         rows = await self._session.execute(
-            select(models.Listing.title, models.Listing.summary)
+            select(
+                models.Listing.title,
+                models.Listing.summary,
+                models.Listing.price_amount,
+                models.Listing.price_currency,
+                models.Listing.attributes,
+                models.Outbox.payload,
+            )
             .join(models.Notification, models.Notification.listing_id == models.Listing.id)
+            .join(
+                models.Subscription, models.Subscription.id == models.Notification.subscription_id
+            )
+            .outerjoin(models.Outbox, models.Outbox.notification_id == models.Notification.id)
             .where(
-                models.Notification.subscription_id == subscription_id,
+                models.Subscription.user_id == user_id,
                 models.Notification.created_at >= since,
+                or_(
+                    models.Outbox.id.is_(None),
+                    models.Outbox.status.in_([OUTBOX_PENDING, OUTBOX_SENT]),
+                ),
             )
         )
-        return [f"{title}\n{summary}" for title, summary in rows]
+        return [
+            _shown_offer(Offer(title, summary, amount, currency, attributes), payload)
+            for title, summary, amount, currency, attributes, payload in rows
+        ]
 
     async def owns_chain(self, *, user_id: int, passport_root: int) -> bool:
         """Принадлежит ли эта цепочка паспортов этому клиенту.
@@ -581,6 +617,18 @@ class DeliveryRepository(Repository):
             .returning(models.Subscription.id)
         )
         return changed.scalar_one_or_none() is not None
+
+
+def _shown_offer(card: Offer, payload: dict[str, Any] | None) -> Offer:
+    """Карточка с той ценой, которую клиент увидел в сообщении."""
+    if payload is None or "price_amount" not in payload:
+        return card
+    amount = payload["price_amount"]
+    return replace(
+        card,
+        amount=Decimal(amount) if amount else None,
+        currency=payload.get("price_currency") or None,
+    )
 
 
 def _outbox(row: models.Outbox, recipient_id: int) -> OutboxMessage:
