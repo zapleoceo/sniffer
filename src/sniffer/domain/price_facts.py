@@ -33,6 +33,7 @@ from sniffer.domain.price_numbers import (
     REDUNDANT_UNIT_FROM,
     currency_code,
     expand_compact,
+    factor,
     is_round_millions,
     numbers,
     plausible,
@@ -81,6 +82,7 @@ from sniffer.domain.text_clean import clean_text
 _WINDOW = 200
 _MAX_TEXT = 6_000
 _MAX_PER_LINE = 60
+HEADER = "header"
 _LETTERS_RE = re.compile(r"[^\W\d_]")
 _NOISE_RE = re.compile(r"#\w+|<[^>]*>")
 _HASHTAG_RE = re.compile(r"#[\w-]+")
@@ -92,6 +94,15 @@ _BARGAIN_RE = re.compile(
     re.IGNORECASE,
 )
 _FOREIGN_SIGN_RE = re.compile(r"\s*[\U000020a0-\U000020bf]")
+# «7 000 000 (деп 1, контракт 3–6 мес)»: сразу за суммой идут условия аренды — залог в
+# месяцах или срок договора. Залог суммой («залог 5 млн») и слово без числа ничего не
+# доказывают: «5.000.000 (залог)» — сам залог.
+_COUNT = r"\s*[:—–-]?\s*(?:(?:от|на|min|from|for|từ)\s+)?\d{1,2}(?:\s*[-–—]\s*\d{1,2})?"
+_TERMS_RE = re.compile(
+    r"\s*[(,|—–-]\s*(?:деп(?:озит)?|залог|deposit|cọc|контракт|договор|contract|hợp\s+đồng)"
+    rf"{_COUNT}\s*(?:мес|month|tháng|[,;)|]|$)",
+    re.IGNORECASE,
+)
 _LABELED = frozenset({"label", "weak", "inline"})
 
 
@@ -102,7 +113,8 @@ class PriceFact:
     ``source`` — сила пометки: ``label`` («Цена:», «Аренда» в начале фразы),
     ``weak`` (метка и слова без двоеточия), ``inline`` (метка в середине фразы:
     «Прошёл ТО стоимостью 4,2 млн»), ``money`` (значок денег перед суммой),
-    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами и торг, см. `_bare_number`).
+    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами, а за ними торг или условия
+    аренды, см. `_bare_number`), ``header`` (шапка бота, которую текст не повторил).
     ``bare`` — число без единицы и валюты, слишком малое для донгов («Цена 19.500»):
     ``value`` хранит его как написано, а масштаб выбирают границы правдоподобия.
 
@@ -143,6 +155,7 @@ class _Around:
     source: str
     alone: bool
     period: str | None
+    under_fee: bool = False
 
 
 def _split(before: str) -> tuple[str, str]:
@@ -185,13 +198,22 @@ def _is_alone(line: str, match: re.Match[str]) -> bool:
     return _LETTERS_RE.search(rest) is None
 
 
-def _around(line: str, match: re.Match[str], end: int, *, carried: bool) -> _Around:
+def _around(
+    line: str, match: re.Match[str], end: int, *, carried: bool, under_fee: bool = False
+) -> _Around:
     before = line[max(0, match.start() - _WINDOW) : match.start()]
     lead, segment = _split(before)
     post = line[end : end + 60]
     source = _source(lead, segment, carried=carried)
     return _Around(
-        before, lead, segment, post, source, _is_alone(line, match), _period(segment, post)
+        before,
+        lead,
+        segment,
+        post,
+        source,
+        _is_alone(line, match),
+        _period(segment, post),
+        under_fee,
     )
 
 
@@ -272,6 +294,40 @@ def _bargained(ctx: _Around) -> bool:
     return not ctx.segment.strip() and _BARGAIN_RE.match(ctx.post) is not None
 
 
+def _with_terms(ctx: _Around) -> bool:
+    """С суммы начинается фраза, а за ней условия аренды: «7 000 000 (деп 1, контракт 3 мес)».
+
+    Под строкой «Депозит» стоит сам депозит.
+    """
+    return not ctx.under_fee and not ctx.segment.strip() and _TERMS_RE.match(ctx.post) is not None
+
+
+def _confirms(line: str, match: re.Match[str]) -> set[int]:
+    """Другое чтение суммы текста, которое шапка бота могла повторить верно.
+
+    «200 донгов» — продавец опустил тысячи, и стул стоит 200 000, а не 200 миллионов;
+    «за 15.500.000+залог» — выписано целиком, хотя ценой без метки не считается;
+    «iPhone за 7.750 млн» — 7 750 000 с лишней единицей, а не миллиарды.
+    Залог, сбор и сумма с чужой ролью шапку не подтверждают.
+    """
+    figure = numbers(match)
+    if figure is None:
+        return set()
+    unit = match.group("unit")
+    spare = factor(unit) == 10**6 and figure.low >= REDUNDANT_UNIT_FROM
+    if unit and not spare:
+        return set()
+    ctx = _around(line, match, figure.end, carried=False)
+    code = currency_code(match.group("cur") or match.group("pcur"))
+    if _rejected(ctx, unit, code) or _role(ctx, second=False) is not None:
+        return set()
+    if spare:
+        return {round(figure.low * (1_000 if figure.low < 1_000_000 else 1))}
+    if code == "VND" and figure.low < 1_000:
+        return {round(figure.low * 1_000)}
+    return {round(figure.low)} if is_round_millions(match.group("lo")) else set()
+
+
 def _spare_ok(ctx: _Around) -> bool:
     """Запись с лишней единицей названа ценой: «Цена 9.000 млн» или строка из одной суммы.
 
@@ -287,7 +343,8 @@ def _spare_ok(ctx: _Around) -> bool:
 
 def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     """Число без единицы и валюты: ``price``, ``small`` (цена в сокращении),
-    ``digits`` (миллионы выписаны полностью, и о них торгуются) или ``None``.
+    ``digits`` (миллионы выписаны полностью, и о них торгуются или за ними условия аренды)
+    или ``None``.
 
     Не год, не этаж, не телефон и не номер: без метки порог выше, потому что
     нечем отличить цену от «2025». «Цена 19.500» у байка и «Цена 8.5» у квартиры —
@@ -307,7 +364,8 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
         return None
     periodic = _period("", ctx.post) is not None
     if ctx.source == "text" and not (ctx.alone or periodic):
-        return "digits" if is_round_millions(match.group("lo")) and _bargained(ctx) else None
+        offered = _bargained(ctx) or _with_terms(ctx)
+        return "digits" if is_round_millions(match.group("lo")) and offered else None
     if (1_000_000 if ctx.source == "text" and not periodic else 100_000) <= amount < 2_000_000_000:
         return "price"
     if amount >= 100_000:
@@ -319,13 +377,13 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     return None
 
 
-def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None:
+def _fact(line: str, match: re.Match[str], *, carried: bool, under_fee: bool) -> PriceFact | None:
     figure = numbers(match)
     if figure is None:
         return None
     # Контекст «после» считается от конца записи суммы, а не от конца совпадения:
     # хвост, не ставший частью суммы («15 млн 500 метров»), — уже слова вокруг неё.
-    ctx = _around(line, match, figure.end, carried=carried)
+    ctx = _around(line, match, figure.end, carried=carried, under_fee=under_fee)
     unit, written = match.group("unit"), match.group("cur") or match.group("pcur")
     code = currency_code(written)
     role = _role(ctx, second=figure.start > match.start("lo"))
@@ -385,7 +443,8 @@ def read_amounts(text: str) -> list[PriceFact]:
     found: list[PriceFact] = []
     header: list[PriceFact] = []
     first = True
-    carried = False
+    carried = under_fee = False
+    named: set[int] = set()
     cleaned = expand_compact(clean_text(text[:_MAX_TEXT]))
     for line in cleaned.splitlines():
         if len(line) <= _WINDOW and AGGREGATOR_LINE_RE.match(line):
@@ -396,7 +455,7 @@ def read_amounts(text: str) -> list[PriceFact]:
         here = [
             fact
             for match in islice(AMOUNT_RE.finditer(line), _MAX_PER_LINE)
-            if (fact := _fact(line, match, carried=carried)) is not None
+            if (fact := _fact(line, match, carried=carried, under_fee=under_fee)) is not None
         ]
         # Сумма, которую отверг и словарь сборов (пустой `raw`), метку списку не продлевает.
         priced = any(fact.raw for fact in here)
@@ -404,9 +463,14 @@ def read_amounts(text: str) -> list[PriceFact]:
             here = [replace(fact, role=BOT_SUM) for fact in here]
         elif first and BOT_HEADER_RE.match(line):
             header, here = here, []
+        elif header:
+            for match in islice(AMOUNT_RE.finditer(line), _MAX_PER_LINE):
+                named |= _confirms(line, match)
         first = first and not line.strip()
         found.extend(here)
         stripped = BOUNDARY_RE.sub(" ", line).strip()
+        if stripped:
+            under_fee = OTHER_BEFORE_RE.match(stripped) is not None
         if stripped and not priced:
             # Метка над списком — строка без цифр: «Цены:», «Условия аренды:».
             # Строка с цифрами, чью сумму отбросил контекст («Плата за
@@ -416,10 +480,12 @@ def read_amounts(text: str) -> list[PriceFact]:
                 and not _DIGIT_RE.search(stripped)
                 and not INCLUDED_RE.search(stripped)
             )
-    return _echoes(header, found, areas_as_money(cleaned) if header else set()) + found
+    return _echoes(header, found, areas_as_money(cleaned) if header else set(), named) + found
 
 
-def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> list[PriceFact]:
+def _echoes(
+    header: list[PriceFact], body: list[PriceFact], areas: set[int], named: set[int]
+) -> list[PriceFact]:
     """Шапка бота «💰 23 500 000 ₫», повторившая из текста сумму с известной чужой ролью.
 
     Или принявшая за деньги площадь (`areas`): 24.12.2026 так стояли десятки квартир, где
@@ -428,8 +494,19 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
     Бот вынимает сумму из того же текста и роли её не знает. Если ту же сумму текст
     называет и ценой, шапка права. Залог роли не имеет (`price_roles`) и шапку не
     опровергает: он часто равен месяцу аренды.
+
+    Сумму, которую текст ценой не повторил, помечаем ``header``: бот складывает в шапку и
+    доход, и пробег, поэтому она уступает любой цене самого текста (`prices._tiers`).
+    ``named`` — другие чтения сумм текста (`_confirms`): они её подтверждают.
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
     roles = dict.fromkeys(areas - priced, BOT_AREA) | dict.fromkeys(disclaimed, BOT_ECHO)
-    return [replace(fact, role=roles.get(fact.amount)) for fact in header]
+    return [
+        replace(
+            fact,
+            role=roles.get(fact.amount),
+            source=fact.source if fact.amount in priced | named else HEADER,
+        )
+        for fact in header
+    ]

@@ -20,9 +20,9 @@ from datetime import UTC
 
 from sniffer.domain.listing_patch import ListingPatch
 from sniffer.domain.price_bounds import price_bounds
-from sniffer.domain.price_facts import PriceFact, read_amounts
+from sniffer.domain.price_facts import HEADER, PriceFact, read_amounts
 from sniffer.domain.price_quote import quote
-from sniffer.domain.price_roles import BOT_AREA, BOT_ECHO, BOT_SUM
+from sniffer.domain.price_roles import BOT_AREA, BOT_ECHO, BOT_ODD, BOT_SUM
 from sniffer.domain.prices import parse_price, possible_prices
 from sniffer.domain.records import Listing
 from sniffer.pipeline.enrich_price import PRICE_ATTRIBUTES
@@ -30,7 +30,7 @@ from sniffer.pipeline.listing_price import price_columns
 
 TO_PRICE = "price_role.to_price"
 TO_UNKNOWN = "price_role.to_unknown"
-_BOT_ROLES = frozenset({BOT_SUM, BOT_ECHO, BOT_AREA})
+_BOT_ROLES = frozenset({BOT_SUM, BOT_ECHO, BOT_AREA, BOT_ODD})
 # Не роли сумм, а причины правки карточки ПРОДАЖИ.
 MISSING = "missing"  # цены в карточке нет, а текст её называет
 OUT_OF_BOUNDS = "out_of_bounds"  # в карточке сумма, за которую такое не продают
@@ -51,19 +51,24 @@ def _amounts(fact: PriceFact) -> set[int]:
     return values | {n for n in (fact.amount, fact.up_to, fact.spare) if n}
 
 
-def wrong_role(listing: Listing, text: str) -> str | None:
-    """Роль, по которой сумма карточки — не цена; `None` — текст этого не доказывает."""
+def wrong_role(listing: Listing, text: str, found: PriceFact | None = None) -> str | None:
+    """Роль, по которой сумма карточки — не цена; `None` — текст этого не доказывает.
+
+    `found` — цена, которую называет сам текст: рядом с ней другая сумма шапки бота не цена.
+    """
+    own = found is not None and found.source != HEADER
     if listing.price_amount is None or listing.price_currency != "VND":
         return None
     old, role = int(listing.price_amount), None
     for fact in read_amounts(text):
         if fact.currency != "VND" or old not in _amounts(fact):
             continue
-        if fact.role is None:
+        odd = own and fact.source == HEADER
+        if fact.role is None and not odd:
             return None
         if role is None or role in _BOT_ROLES:
             # Роль из текста говорит больше, чем «это слагаемое шапки».
-            role = fact.role
+            role = fact.role or BOT_ODD
     return role
 
 
@@ -89,7 +94,7 @@ def correct_price(listing: Listing, text: str) -> Correction | None:
     """Правка карточки или `None`, если её цена не опровергнута."""
     found = parse_price(text, category=listing.category, deal_type=listing.deal_type)
     new = price_columns(found, listing.deal_type)
-    role = wrong_role(listing, text)
+    role = wrong_role(listing, text, found if new.amount is not None else None)
     if role is None and new.amount is not None:
         role = _sale_gap(listing, text)
     if role is None:

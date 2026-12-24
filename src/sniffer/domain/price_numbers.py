@@ -31,6 +31,10 @@ MAX_DIGITS = 18
 # Левая граница обязательна: без неё серия из шести тысяч цифр пробовалась с
 # каждой позиции и разбор занимал четверть секунды (замер Opus 03.10.2026).
 _COMPACT_RE = re.compile(r"(?<!\d)(\d{1,18})\s*(tr|triệu|trieu)(\d{1,3})(?!\d)", re.IGNORECASE)
+# «3ty2» — 3,2 миллиарда. После хвоста не должно быть буквы: «5tỷ2PN» — две спальни.
+_COMPACT_BILLIONS_RE = re.compile(
+    r"(?<![\d.,])(\d{1,3})\s?(?:tỷ|tỉ|ty)(\d{1,3})(?!\w)", re.IGNORECASE
+)
 # «2,699 tỷ», «10,473 tỷ» — дробь, а не тысячи миллиардов: такой цены не бывает. У «triệu»
 # не так: «2.500 triệu» — это 2,5 миллиарда.
 _BILLIONS_RE = re.compile(r"\d{1,3}[.,]\d{3}")
@@ -61,12 +65,12 @@ def is_round_millions(raw: str) -> bool:
 
 
 def expand_compact(text: str) -> str:
-    """«9tr5» → «9.5 tr»: так число читается обычным разбором."""
+    """«9tr5» → «9.5 tr», «3ty2» → «3.2 tỷ»: так число читается обычным разбором."""
 
     def spelled(match: re.Match[str]) -> str:
         return f"{match.group(1)}.{match.group(3).rstrip('0') or '0'} {match.group(2)}"
 
-    return _COMPACT_RE.sub(spelled, text)
+    return _COMPACT_RE.sub(spelled, _COMPACT_BILLIONS_RE.sub(r"\1.\2 tỷ", text))
 
 
 def factor(unit: str | None) -> int:

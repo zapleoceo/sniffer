@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from sniffer.domain.price_bounds import price_bounds
-from sniffer.domain.price_facts import PriceFact, parse_prices
+from sniffer.domain.price_facts import HEADER, PriceFact, parse_prices
 from sniffer.domain.price_numbers import MAX_PLAUSIBLE_VND, plausible
 from sniffer.domain.price_vocab import RENT_LABEL_RE, SELL_LABEL_RE, TO_MONTH
 
@@ -30,7 +30,9 @@ __all__ = [
 # Пометка сильнее: «Цена:» в начале фразы надёжнее значка денег и метки посреди
 # фразы, а они надёжнее голой суммы. Итоговую строку агрегатора не читаем вовсе:
 # она повторяет цену текста, а где расходится — ошибается она.
-_RANK = {"label": 0, "weak": 1, "money": 1, "inline": 1, "text": 2, "digits": 3}
+_RANK = {"label": 0, "weak": 1, "money": 1, "inline": 1, "text": 2, "digits": 3, HEADER: 4}
+# Читаются по очереди и лишь когда более сильной цены в тексте нет.
+_LATE = ("digits", HEADER)
 # Только для проверки границ у сумм в долларах, не для показа клиенту.
 _ROUGH_USD_VND = 25_000
 # Если такое продают дороже, «2.500 triệu» — обычная запись миллиардов, а не лишняя единица.
@@ -107,7 +109,7 @@ def _same_side(pool: list[PriceFact], rent: bool | None) -> list[PriceFact]:
 def _tiers(
     facts: list[PriceFact], sale: Bounds | None, *, rent: bool | None
 ) -> Iterator[list[PriceFact]]:
-    """Суммы по силе чтения: буквальные, потом без лишней единицы, потом голые миллионы.
+    """Суммы по силе чтения: буквальные, без лишней единицы, голые миллионы, шапка бота.
 
     Следующий ряд нужен, только если в прежнем цены нет: новое чтение заполняет пустоту, но
     никогда не спорит с ценой, которую продавец написал обычным образом.
@@ -116,10 +118,11 @@ def _tiers(
     yield [
         fact
         for fact in facts
-        if fact.source != "digits" and (fact.bare or plausible(fact.amount, fact.currency))
+        if fact.source not in _LATE and (fact.bare or plausible(fact.amount, fact.currency))
     ]
     yield [s for fact in facts if (s := _spared(fact, sale, rent=bool(rent))) is not None]
-    yield [fact for fact in facts if fact.source == "digits"]
+    for late in _LATE:
+        yield [fact for fact in facts if fact.source == late]
 
 
 def _fitting(
@@ -201,6 +204,8 @@ def possible_prices(text: str, *, category: str, deal_type: str) -> set[tuple[st
         for tier in _tiers(parse_prices(text), sale, rent=rent)
         for fact in _fitting(tier, bounds, rent=rent)
     ]
+    # Шапка бота, которую текст не повторил, рядом с ценой текста — не вторая возможная цена.
+    fitting = [fact for fact in fitting if fact.source != HEADER] or fitting
     return {(fact.currency, n) for fact in fitting for n in (fact.amount, fact.up_to) if n}
 
 
