@@ -881,3 +881,11 @@ def test_a_sport_family_carries_no_displacement(model: str) -> None:
     «неизвестное ≠ несовпадение», а не отсекается выдуманным классом).
     """
     assert model_engine_cc(model) is None
+
+
+@pytest.mark.parametrize("name", ["PG-1", "PG1", "PG 1", "pg_1"])
+def test_pg1_uses_exact_underbone_model_and_displacement(name: str) -> None:
+    passport = parse_query(f"Yamaha {name}", default_city=CITY)
+    assert passport.attributes["model"] == "pg_1"
+    assert passport.attributes["engine_cc"] == 114
+    assert model_transmission("pg_1") == "semi"

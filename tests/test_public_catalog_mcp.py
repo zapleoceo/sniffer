@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -13,13 +15,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sniffer.bot import catalog_entry
+from sniffer.catalog_mcp import server
 from sniffer.catalog_mcp.address import MCP_URL
 from sniffer.dashboard.app import create_app
 from sniffer.db.models import Chat, Listing, Outbox, RawMessage, User
 from sniffer.db.repositories.delivery import DeliveryRepository
 from sniffer.db.repositories.public_catalog import PublicCatalogRepository
 from sniffer.domain.passport import Category
-from sniffer.domain.public_catalog import Filters
+from sniffer.domain.public_catalog import Filters, Page
 from tests import billing_support as tg
 from tests.deploy_support import script
 from tests.shell_support import function_source, needs_bash, run
@@ -80,6 +83,52 @@ def test_mcp_http_discovery_and_protocol_allowlist() -> None:
         assert _call(client, "tools/list", host="wrong.invalid").status_code == 421
         assert client.post(PATH, content="x" * 17000, headers=HEADERS).status_code == 413
         assert client.get("/database").status_code == 401
+
+
+def test_mcp_search_accepts_the_motorcycle_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Filters] = []
+
+    @asynccontextmanager
+    async def no_database() -> AsyncIterator[None]:
+        yield None
+
+    async def page(self: PublicCatalogRepository, spec: Filters, **kwargs: Any) -> Page:
+        seen.append(spec)
+        return Page(items=[], next_before_id=None)
+
+    monkeypatch.setattr(server, "session_scope", no_database)
+    monkeypatch.setattr(PublicCatalogRepository, "page", page)
+    preset = {
+        "city": "nha_trang",
+        "category": "motorbike",
+        "deal_type": "sell",
+        "min_engine_cc": 110,
+        "max_engine_cc": 350,
+        "max_price_vnd": 30_000_000,
+        "motorbike_body_types": ["con_tay"],
+        "motorbike_body_model_exceptions": ["pg_1"],
+    }
+    with TestClient(create_app(), base_url="https://lbot.zapleo.com") as client:
+        result = _call(
+            client,
+            "tools/call",
+            {
+                "name": "search_listings",
+                "arguments": {"filters": preset},
+            },
+        ).json()["result"]
+        assert not result.get("isError")
+        assert seen == [Filters.model_validate(preset)]
+        bad = _call(
+            client,
+            "tools/call",
+            {
+                "name": "search_listings",
+                "arguments": {"filters": preset | {"motorbike_body_types": []}},
+            },
+        ).json()["result"]
+        assert bad["isError"]
+        assert len(seen) == 1
 
 
 async def test_bot_hands_out_mcp_and_rejects_old_checkout(
