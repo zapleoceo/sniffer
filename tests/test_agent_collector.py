@@ -25,6 +25,7 @@ from sniffer.broker.client import BrokerCapError, BrokerClient
 from sniffer.config import Settings
 from sniffer.db.repositories.collection_sources import CollectionSourceRepository
 from sniffer.db.repositories.collection_tasks import CollectionLease, LeaseLost
+from sniffer.runtime.service import until_stopped
 
 NOW = datetime.now(UTC)
 Storage = tuple[SimpleNamespace, Sessions, list[int]]
@@ -75,6 +76,7 @@ def storage(monkeypatch: pytest.MonkeyPatch) -> Storage:
         complete=AsyncMock(),
         fail=AsyncMock(),
         release_after_reply=AsyncMock(),
+        release=AsyncMock(),
         heartbeat=AsyncMock(),
     )
     session = SimpleNamespace(commit=AsyncMock())
@@ -535,6 +537,47 @@ async def test_cancellation_never_marks_unknown_outcome_complete(storage: Storag
         ).tick()
     repo.complete.assert_not_awaited()
     repo.fail.assert_not_awaited()
+
+
+async def test_a_stop_mid_collection_hands_the_lease_back(storage: Storage) -> None:
+    repo, sessions, _ = storage
+    started = asyncio.Event()
+
+    async def long(_lease: CollectionLease) -> dict[str, int]:
+        started.set()
+        await asyncio.sleep(180)
+        return {}
+
+    stop = asyncio.Event()
+    worker = collector.Collector(sessions=sessions, work=long)
+    passing = asyncio.create_task(until_stopped(stop, worker.tick))
+    await started.wait()
+    stop.set()
+    assert await asyncio.wait_for(passing, timeout=2) == 0
+    repo.release.assert_awaited_once_with(LEASE.id, LEASE.token)
+    repo.complete.assert_not_awaited()
+    repo.fail.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", [LeaseLost(), OSError("db"), None])
+async def test_a_failed_or_stuck_release_does_not_hold_the_stop(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, failure: Exception | None
+) -> None:
+    repo, sessions, _ = storage
+    monkeypatch.setattr(collector, "RELEASE_TIMEOUT_S", 0.05)
+
+    async def release(*_args: object) -> None:
+        if failure is not None:
+            raise failure
+        await asyncio.sleep(180)
+
+    repo.release.side_effect = release
+    worker = collector.Collector(
+        sessions=sessions, work=AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(worker.tick(), timeout=2)
+    repo.release.assert_awaited_once()
 
 
 async def test_old_worker_does_not_finish_after_lease_loss(storage: Storage) -> None:

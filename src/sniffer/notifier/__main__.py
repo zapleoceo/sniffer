@@ -55,7 +55,9 @@ async def run(stop: asyncio.Event) -> None:
     # can still resync slots and cancel individual provider renewals.
     async def delivery_tick() -> bool:
         # Evaluate both queues even when the first still has pending rows.
-        owner_work = await delivery.tick()
+        owner_work = await delivery.tick(stop=stop)
+        if stop.is_set():
+            return bool(owner_work)
         try:
             watch_work = await catalog_watches.tick(send)
         except Exception as exc:
