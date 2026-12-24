@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +21,7 @@ from sniffer.agent_app import collector, collector_gateway, marketplace_workflow
 from sniffer.agent_app.collector_gateway import CollectorGateway, Sessions
 from sniffer.agent_app.contracts import CollectionScope
 from sniffer.agent_app.extraction import Original, extract, observation
-from sniffer.broker.client import BrokerCapError
+from sniffer.broker.client import BrokerCapError, BrokerClient
 from sniffer.config import Settings
 from sniffer.db.repositories.collection_sources import CollectionSourceRepository
 from sniffer.db.repositories.collection_tasks import CollectionLease, LeaseLost
@@ -448,14 +450,19 @@ async def test_only_a_spent_cap_waits_for_utc_midnight(
     assert repo.claim.await_count == 1
 
 
-@pytest.mark.parametrize(("code", "delay"), [("zero_budget_cap", 3600), ("budget_cap", 40_000)])
+@pytest.mark.parametrize(
+    ("code", "delay"),
+    [("zero_budget_cap", 3600), ("partial_zero_budget_cap", 3600), ("budget_cap", 40_000)],
+)
 async def test_reply_recovery_keeps_the_kind_of_cap(
     storage: Storage, monkeypatch: pytest.MonkeyPatch, code: str, delay: int
 ) -> None:
     repo, sessions, _ = storage
     monkeypatch.setattr(collector, "_cap_delay", lambda: 40_000)
     cap_reply = AsyncMock(side_effect=[RuntimeError("database unavailable"), None])
-    work = AsyncMock(side_effect=BrokerCapError(zero_cap=code == "zero_budget_cap"))
+    error = BrokerCapError(zero_cap=code != "budget_cap")
+    error.after_answers = code == "partial_zero_budget_cap"
+    work = AsyncMock(side_effect=error)
     worker = collector.Collector(sessions=sessions, work=work, cap_reply=cap_reply)
 
     await worker.tick()
@@ -471,7 +478,9 @@ async def test_reply_recovery_keeps_the_kind_of_cap(
 
     assert repo.release_after_reply.await_args.args[2] == code
     assert repo.release_after_reply.await_args.kwargs["retry_seconds"] == delay
-    assert repo.release_after_reply.await_args.kwargs["counts_attempt"] is (code == "budget_cap")
+    assert repo.release_after_reply.await_args.kwargs["counts_attempt"] is (
+        code != "zero_budget_cap"
+    )
     assert work.await_count == 1
 
 
@@ -728,6 +737,88 @@ async def test_real_mcp_collector_calls_known_source_without_model_tool_json(
     repo.publish.assert_awaited_once()
     repo.record_coverage.assert_awaited_once_with(11, "trusted", "chotot", "success")
     broker.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("read", "invalid", "code"),
+    [
+        (11, False, "partial_zero_budget_cap"),
+        (0, False, "zero_budget_cap"),
+        (0, True, "partial_zero_budget_cap"),
+    ],
+)
+async def test_a_zero_cap_after_any_model_answer_spends_the_attempt(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, read: int, invalid: bool, code: str
+) -> None:
+    """The next run reads every listing again, so a partly read one is not free."""
+    tasks, sessions, _ = storage
+    lease = CollectionLease(
+        11, "trusted", {**LEASE.scope, "sources": ["chotot"]}, 1, LEASE.deadline_at
+    )
+    tasks.claim.return_value = lease
+    originals = [
+        Original(
+            "chotot",
+            str(n),
+            f"https://www.chotot.com/{n}.htm",
+            f"Scooter {n}",
+            f"Selling scooter {n} in Nha Trang for 5000000 VND",
+            NOW,
+        )
+        for n in range(1, 13)
+    ]
+    gateway = CollectorGateway(lease, sessions=sessions, fetch=AsyncMock(return_value=originals))
+    catalog = SimpleNamespace(
+        stage=AsyncMock(return_value=20),
+        publish=AsyncMock(return_value=True),
+        record_coverage=AsyncMock(),
+        duplicate_of=AsyncMock(return_value=None),
+    )
+    model = "codex-sub/gpt-6.1-sol"
+    submits = 0
+
+    def broker(request: httpx.Request) -> httpx.Response:
+        nonlocal submits
+        if request.method == "POST":
+            submits += 1
+            return httpx.Response(202, json={"job_id": submits})
+        if invalid and submits == 1:
+            text = "junk"
+        elif submits <= read:
+            text = json.dumps(FACTS)
+        else:
+            refusal = "daily budget cap reached: the cap is $0, so paid models are not allowed"
+            return httpx.Response(
+                200, json={"status": "error", "error": refusal, "poll_after_s": 0}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "done",
+                "text": text,
+                "provider": "codex-sub",
+                "model": model,
+                "billing_type": "subscription",
+                "finish_reason": "stop",
+            },
+        )
+
+    settings = Settings(_env_file=None, broker_primary_model=model)  # type: ignore[call-arg]
+    monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
+    client = BrokerClient(httpx.AsyncClient(transport=httpx.MockTransport(broker)))
+    monkeypatch.setattr(marketplace_workflow, "CollectorGateway", lambda _: gateway)
+    monkeypatch.setattr(marketplace_workflow, "BrokerClient", lambda **_: client)
+    monkeypatch.setattr(marketplace_workflow, "session_scope", sessions)
+    monkeypatch.setattr(marketplace_workflow, "CatalogObservationRepository", lambda _: catalog)
+    monkeypatch.setattr(collector_gateway, "CatalogObservationRepository", lambda _: catalog)
+
+    assert await collector.Collector(sessions=sessions).tick() == 1
+
+    assert catalog.stage.await_count == read
+    assert submits == read + (2 if invalid else 1)
+    assert tasks.fail.await_args.args[2] == code
+    assert tasks.fail.await_args.kwargs["counts_attempt"] is (code != "zero_budget_cap")
+    assert tasks.fail.await_args.kwargs["retry_seconds"] == 3600
 
 
 async def test_marketplace_source_failure_records_error_without_publication(

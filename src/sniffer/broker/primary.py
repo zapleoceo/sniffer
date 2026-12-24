@@ -14,7 +14,8 @@ from sniffer.broker.agent import agent_headers
 CAP_ERROR = "daily budget cap reached"
 # Так он уточняет, что лимит проекта равен нулю: ничего не потрачено и в 00:00 UTC
 # ничего не изменится, просто бесплатные модели сейчас не ответили.
-ZERO_CAP = "the cap is $0"
+# Запятая отличает ноль от дробного лимита («$0.50»).
+ZERO_CAP = "the cap is $0,"
 
 CapReason = Literal["cap", "zero_cap"]
 

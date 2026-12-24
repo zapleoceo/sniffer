@@ -33,6 +33,8 @@ Process = Callable[[CollectionLease], Awaitable[dict[str, int]]]
 Reply = Callable[[CollectionLease], Awaitable[int]]
 # Имена оканчиваются одинаково: по окончанию выбирается ответ без вызова брокера.
 CAP_CODE, ZERO_CAP_CODE = "budget_cap", "zero_budget_cap"
+# Нулевой лимит посреди сбора: модель уже отвечала, такой запуск тратит попытку.
+PARTIAL_ZERO_CAP_CODE = "partial_zero_budget_cap"
 
 
 class Collector:
@@ -187,7 +189,9 @@ class Collector:
 
 def _cap_code(exc: BaseException) -> str | None:
     if isinstance(exc, BrokerCapError):
-        return ZERO_CAP_CODE if exc.zero_cap else CAP_CODE
+        if not exc.zero_cap:
+            return CAP_CODE
+        return PARTIAL_ZERO_CAP_CODE if exc.after_answers else ZERO_CAP_CODE
     if isinstance(exc, BaseExceptionGroup):
         return next((code for child in exc.exceptions if (code := _cap_code(child))), None)
     return None

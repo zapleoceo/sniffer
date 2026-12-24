@@ -36,7 +36,10 @@ class BrokerCapError(BrokerError):
 
     Исчерпанный лимит ждёт 00:00 UTC. `zero_cap` — лимит равен нулю: полночь
     ничего не меняет, ждать надо, пока снова ответят бесплатные модели.
+    `after_answers` ставит тот, кто вёл серию запросов: до отказа модель уже отвечала.
     """
+
+    after_answers = False
 
     def __init__(self, message: str = CAP_ERROR, *, zero_cap: bool = False) -> None:
         self.zero_cap = zero_cap
@@ -112,6 +115,8 @@ class BrokerClient:
         # процесс без БД платили за это на ровном месте. Кто хочет учёт —
         # передаёт приёмник (`broker/usage.py::default_usage_sink`).
         self._usage = usage
+        # Сколько раз модель ответила этому клиенту, включая негодные ответы.
+        self.answers = 0
         self._prompt_source = prompt_source
 
     async def _prompt(self) -> AgentPrompt:
@@ -473,6 +478,7 @@ class BrokerClient:
         значило бы выбрасывать то, за что заплатили, из-за недоступной базы.
         Поэтому ошибка идёт в лог, а не наружу.
         """
+        self.answers += 1
         if self._usage is None:
             return
         try:

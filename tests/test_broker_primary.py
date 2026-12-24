@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from sniffer.broker.client import BrokerCapError, BrokerClient, BrokerError, BrokerResult
-from sniffer.broker.primary import PrimaryStopped, _guard
+from sniffer.broker.primary import PrimaryStopped, _guard, cap_reason
 from sniffer.config import Settings
 from sniffer.domain.records import Listing
 from sniffer.worker.screening import Screening
@@ -191,6 +191,20 @@ async def test_old_chain_tells_a_zero_cap_from_a_spent_one(
         await ask(client(fake, monkeypatch))
     assert len(fake.jobs) == 2
     assert caught.value.zero_cap is (mode == "zero_cap")
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (CAP_TEXTS["zero_cap"], "zero_cap"),
+        (CAP_TEXTS["zero_cap"].replace("$0,", "$0.50,"), "cap"),
+        (CAP_TEXTS["zero_cap"].replace("$0,", "$0.05,"), "cap"),
+        (CAP_TEXTS["cap"], "cap"),
+        ("no provider available", None),
+    ],
+)
+def test_a_fractional_cap_is_not_zero(text: str, reason: str | None) -> None:
+    assert cap_reason(text) == reason
 
 
 async def test_a_refused_screening_pass_asks_the_broker_for_one_batch_only(
