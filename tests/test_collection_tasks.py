@@ -6,9 +6,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from sniffer.agent_app import collector, followup
+from sniffer.broker.client import BrokerCapError
 from sniffer.db import models
 from sniffer.db.collection_models import CollectionAction, CollectionTask
 from sniffer.db.repositories import PassportRepository, UserRepository
@@ -360,3 +362,108 @@ async def test_reply_only_recovery_does_not_repeat_or_consume_collection_attempt
     await repo.release_after_reply(task, reply_lease.token, "budget_cap", retry_seconds=1)
     state = (await repo.status_for(user.id, passport.root, 1))[0]
     assert state["status"] == "failed" and state["attempts"] == 1
+
+
+async def _subscribed(session: AsyncSession, tg_user: int, window: str) -> tuple[int, int, int]:
+    user = await UserRepository(session).get_or_create(tg_user)
+    assert user.id is not None
+    passport = await PassportRepository(session).save_new(
+        user.id, Passport(intent=Intent.RENT, category=Category.MOTORBIKE, city="nha_trang")
+    )
+    task = await CollectionTaskRepository(session).enqueue(
+        {**SCOPE, "deal_type": "rent_out"},
+        user_id=user.id,
+        request_id=passport.root,
+        request_version=1,
+        window_key=window,
+    )
+    return task, user.id, passport.root
+
+
+async def test_hours_of_zero_cap_keep_the_task_and_answer_the_client_once(
+    db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with sessions() as setup:
+        task, user, _request = await _subscribed(setup, 115001, "zero-cap")
+        await setup.commit()
+    monkeypatch.setattr(followup, "session_scope", sessions)
+    hours = 10
+    work = AsyncMock(side_effect=[*[BrokerCapError(zero_cap=True)] * hours, {"stored": 1}])
+
+    async def state() -> CollectionTask:
+        async with sessions() as session:
+            row = await session.get(CollectionTask, task)
+            assert row is not None
+            return row
+
+    async def hour_passes() -> None:
+        async with sessions() as session:
+            await session.execute(
+                update(CollectionTask).values(run_after=datetime.now(UTC) - timedelta(seconds=1))
+            )
+            await session.commit()
+
+    for hour in range(hours):
+        # A fresh collector has no pause left, as after an hour.
+        assert await collector.Collector(sessions=sessions, work=work).tick() == 1
+        row = await state()
+        assert (row.status, row.attempts, row.error_code) == ("pending", 0, "zero_budget_cap")
+        assert work.await_count == hour + 1
+        await hour_passes()
+    assert await collector.Collector(sessions=sessions, work=work).tick() == 1
+
+    assert (await state()).status == "done"
+    async with sessions() as session:
+        sent = await session.scalar(
+            select(func.count()).select_from(models.Outbox).where(models.Outbox.user_id == user)
+        )
+    assert sent == 1
+
+
+@pytest.mark.parametrize(
+    ("age_days", "counts", "statuses"),
+    [
+        (0, False, ["pending"] * 5),
+        (8, False, ["pending", "pending", "failed"]),
+        (0, True, ["pending", "pending", "failed"]),
+    ],
+)
+@pytest.mark.parametrize("reply_failed", [False, True])
+async def test_only_a_fresh_uncounted_failure_gives_the_attempt_back(
+    db_session: AsyncSession,
+    age_days: int,
+    counts: bool,
+    statuses: list[str],
+    reply_failed: bool,
+) -> None:
+    task, user, request = await _subscribed(db_session, 116001, "attempts")
+    repo = CollectionTaskRepository(db_session)
+    past = datetime.now(UTC) - timedelta(seconds=1)
+    await db_session.execute(
+        update(CollectionTask).values(created_at=past - timedelta(days=age_days))
+    )
+    code = "budget_cap" if counts else "zero_budget_cap"
+    seen = []
+    for _ in statuses:
+        await db_session.execute(update(CollectionTask).values(run_after=past))
+        lease = await repo.claim()
+        assert lease is not None
+        await repo.queue_reply(
+            task, lease.token, CollectionRecipient(user, request, 1), {"kind": "collection_result"}
+        )
+        if reply_failed:
+            for _retry in range(2):
+                await repo.fail(task, lease.token, f"reply_failed_{code}", retry_seconds=1)
+                await db_session.execute(
+                    update(CollectionTask).values(run_after=past, status="pending")
+                )
+                lease = await repo.claim_reply()
+                assert lease is not None
+            await repo.release_after_reply(
+                task, lease.token, code, retry_seconds=1, counts_attempt=counts
+            )
+        else:
+            await repo.fail(task, lease.token, code, retry_seconds=1, counts_attempt=counts)
+        seen.append((await repo.status_for(user, request, 1))[0]["status"])
+    assert seen == statuses

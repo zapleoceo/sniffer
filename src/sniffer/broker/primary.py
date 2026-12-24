@@ -10,16 +10,32 @@ import httpx
 
 from sniffer.broker.agent import agent_headers
 
+# Брокер начинает этим текстом отказ, когда платный путь проекту закрыт.
+CAP_ERROR = "daily budget cap reached"
+# Так он уточняет, что лимит проекта равен нулю: ничего не потрачено и в 00:00 UTC
+# ничего не изменится, просто бесплатные модели сейчас не ответили.
+# Запятая отличает ноль от дробного лимита («$0.50»).
+ZERO_CAP = "the cap is $0,"
+
+CapReason = Literal["cap", "zero_cap"]
+
+
+def cap_reason(text: str) -> CapReason | None:
+    """Единственное место, где отказ по лимиту узнаётся по тексту брокера."""
+    if CAP_ERROR not in text:
+        return None
+    return "zero_cap" if ZERO_CAP in text else "cap"
+
 
 class PrimaryStopped(RuntimeError):
-    def __init__(self, reason: Literal["cap", "access", "uncertain"]) -> None:
+    def __init__(self, reason: Literal["cap", "zero_cap", "access", "uncertain"]) -> None:
         self.reason = reason
         super().__init__(f"subscription attempt stopped: {reason}")
 
 
 def _guard(response: httpx.Response) -> None:
-    if response.status_code >= 400 and "daily budget cap reached" in response.text:
-        raise PrimaryStopped("cap")
+    if response.status_code >= 400 and (capped := cap_reason(response.text)):
+        raise PrimaryStopped(capped)
     if response.status_code in {401, 403}:
         raise PrimaryStopped("access")
 
@@ -71,8 +87,8 @@ async def attempt(
                 if body.get("status") == "done":
                     return body, job_id
                 if body.get("status") in {"error", "failed", "cancelled"}:
-                    if "daily budget cap reached" in str(body.get("error", "")):
-                        raise PrimaryStopped("cap")
+                    if capped := cap_reason(str(body.get("error", ""))):
+                        raise PrimaryStopped(capped)
                     return None
                 if body.get("tool_calls"):
                     # Subscription tools pause a live CLI and require /tool-results,
@@ -116,9 +132,9 @@ async def cancel_job(
                 response.raise_for_status()
                 body = response.json()
                 if body.get("status") in {"error", "failed"} and (
-                    "daily budget cap reached" in str(body.get("error", ""))
+                    capped := cap_reason(str(body.get("error", "")))
                 ):
-                    raise PrimaryStopped("cap")
+                    raise PrimaryStopped(capped)
                 if body.get("status") == "done":
                     return body, job_id
                 if body.get("status") in {"error", "failed", "cancelled"}:

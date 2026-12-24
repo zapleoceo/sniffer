@@ -11,7 +11,7 @@ import structlog
 from sniffer.agent_app.collector_gateway import CollectorGateway
 from sniffer.agent_app.extraction import extract
 from sniffer.agent_app.mcp_server import connect
-from sniffer.broker.client import BrokerClient
+from sniffer.broker.client import BrokerCapError, BrokerClient
 from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.catalog_observations import CatalogObservationRepository
@@ -35,7 +35,13 @@ async def process(lease: CollectionLease) -> dict[str, int]:
             if set(gateway.outcomes) != set(gateway.scope.sources):
                 raise ValueError("incomplete_collection")
             for index, original in enumerate(gateway.originals):
-                extracted = await extract(original, broker)
+                try:
+                    extracted = await extract(original, broker)
+                except BrokerCapError as exc:
+                    # The next run reads every original again: the lease runner must
+                    # know that this one already spent model calls.
+                    exc.after_answers = broker.answers > 0
+                    raise
                 result = await session.call_tool(
                     "catalog_stage", {"index": index, "extracted": extracted}
                 )

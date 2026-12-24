@@ -21,14 +21,10 @@ from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
 from sniffer.broker.output import InvalidOutput, OutputReason, check_schema, parse_object
 from sniffer.broker.pins import pinned_model
-from sniffer.broker.primary import PrimaryStopped, attempt
+from sniffer.broker.primary import CAP_ERROR, PrimaryStopped, attempt, cap_reason
 from sniffer.config import get_settings
 
 log = structlog.get_logger(__name__)
-
-# Брокер отдаёт ровно этот текст, когда исчерпан дневной cap проекта.
-# Ошибка ТЕРМИНАЛЬНАЯ: ретраи не создают бюджет, ждать до полуночи UTC.
-CAP_ERROR = "daily budget cap reached"
 
 
 class BrokerError(RuntimeError):
@@ -36,7 +32,18 @@ class BrokerError(RuntimeError):
 
 
 class BrokerCapError(BrokerError):
-    """Дневной лимит проекта исчерпан. Не ретраить до 00:00 UTC."""
+    """Брокер отказал по дневному лимиту проекта; сразу не ретраить.
+
+    Исчерпанный лимит ждёт 00:00 UTC. `zero_cap` — лимит равен нулю: полночь
+    ничего не меняет, ждать надо, пока снова ответят бесплатные модели.
+    `after_answers` ставит тот, кто вёл серию запросов: до отказа модель уже отвечала.
+    """
+
+    after_answers = False
+
+    def __init__(self, message: str = CAP_ERROR, *, zero_cap: bool = False) -> None:
+        self.zero_cap = zero_cap
+        super().__init__(message)
 
 
 class BrokerOutputError(BrokerError):
@@ -108,6 +115,8 @@ class BrokerClient:
         # процесс без БД платили за это на ровном месте. Кто хочет учёт —
         # передаёт приёмник (`broker/usage.py::default_usage_sink`).
         self._usage = usage
+        # Сколько раз модель ответила этому клиенту, включая негодные ответы.
+        self.answers = 0
         self._prompt_source = prompt_source
 
     async def _prompt(self) -> AgentPrompt:
@@ -275,8 +284,8 @@ class BrokerClient:
                 cancel_timeout_s=self._settings.broker_primary_cancel_timeout_s,
             )
         except PrimaryStopped as exc:
-            if exc.reason == "cap":
-                raise BrokerCapError(CAP_ERROR) from None
+            if exc.reason in {"cap", "zero_cap"}:
+                raise BrokerCapError(zero_cap=exc.reason == "zero_cap") from None
             raise BrokerError(str(exc)) from None
         if reply is None:
             log.info("broker.primary_fallback", model=model, reason="unavailable")
@@ -451,9 +460,9 @@ class BrokerClient:
                 return _result(body, job_id)
             if status == "error":
                 error = str(body.get("error", ""))
-                if CAP_ERROR in error:
+                if capped := cap_reason(error):
                     log.warning("broker.cap_reached", job_id=job_id)
-                    raise BrokerCapError(error)
+                    raise BrokerCapError(error, zero_cap=capped == "zero_cap")
                 raise BrokerError(error)
 
             # Брокер сам подсказывает, когда прийти снова, и расширяет
@@ -469,6 +478,7 @@ class BrokerClient:
         значило бы выбрасывать то, за что заплатили, из-за недоступной базы.
         Поэтому ошибка идёт в лог, а не наружу.
         """
+        self.answers += 1
         if self._usage is None:
             return
         try:

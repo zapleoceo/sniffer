@@ -57,6 +57,13 @@ class CollectionDeliveryState:
     sent_at: datetime | None
 
 
+# Сколько дней от создания задачи не тратит попытку запуск, в котором модель не ответила
+# ни разу (`counts_attempt=False`). Дальше он считается как обычный сбой, и задача
+# заканчивается сама. Запуск, где модель уже отвечала, тратит попытку всегда: следующий
+# читает те же объявления заново.
+FREE_RETRY_DAYS = 7
+
+
 def fingerprint(value: dict[str, Any]) -> str:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(payload) > 16000:
@@ -308,7 +315,13 @@ class CollectionTaskRepository(Repository):
         )
 
     async def fail(
-        self, task_id: int, lease_token: str, error_code: str, *, retry_seconds: int = 300
+        self,
+        task_id: int,
+        lease_token: str,
+        error_code: str,
+        *,
+        retry_seconds: int = 300,
+        counts_attempt: bool = True,
     ) -> None:
         _positive(retry_seconds, 86400)
         if (
@@ -318,6 +331,8 @@ class CollectionTaskRepository(Repository):
         ):
             raise ValueError("invalid_collection_error_code")
         await self.require_lease(task_id, lease_token)
+        if not counts_attempt:
+            await self._give_attempt_back(task_id)
         await self._session.execute(
             text("""
             WITH state AS (
@@ -349,12 +364,15 @@ class CollectionTaskRepository(Repository):
         error_code: str,
         *,
         retry_seconds: int,
+        counts_attempt: bool = True,
     ) -> None:
         """Finish answer-only recovery, then restore bounded collection retry."""
         _positive(retry_seconds, 86400)
         if not error_code or len(error_code) > 100:
             raise ValueError("invalid_collection_error_code")
         await self.require_lease(task_id, lease_token)
+        if not counts_attempt:
+            await self._give_attempt_back(task_id)
         result = await self._session.execute(
             text("""
             UPDATE collection_tasks t SET
@@ -374,6 +392,17 @@ class CollectionTaskRepository(Repository):
         )
         if result.scalar_one_or_none() is None:
             raise LeaseLost("collection_reply_not_durable")
+
+    async def _give_attempt_back(self, task_id: int) -> None:
+        """`claim` already counted this run; the caller holds the lease and its row lock."""
+        await self._session.execute(
+            text("""
+            UPDATE collection_tasks SET attempts=attempts-1
+            WHERE id=:id AND attempts>0
+                AND created_at>clock_timestamp()-make_interval(days => CAST(:days AS integer))
+        """),
+            {"id": task_id, "days": FREE_RETRY_DAYS},
+        )
 
     async def unsubscribe(self, user_id: int, request_id: int) -> None:
         # Lock tasks first, same order as enqueue, then subscribers; concurrent attach

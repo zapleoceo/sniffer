@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import Any, Final
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from sniffer.broker.client import BrokerCapError, BrokerClient, BrokerError, BrokerResult
+from sniffer.broker.primary import PrimaryStopped, _guard, cap_reason
 from sniffer.config import Settings
+from sniffer.domain.records import Listing
+from sniffer.worker.screening import Screening
 
 TERRA: Final = "codex-sub/gpt-6.1-terra"
 LITE = "gemini/gemini-3.5-flash-lite"
 SCHEMA = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+
+# The broker's own texts (AIbroker, llm_service.cap_message).
+CAP_TEXTS = {
+    "cap": "daily budget cap reached — retry after 00:00 UTC",
+    "zero_cap": (
+        "daily budget cap reached: the cap is $0, so paid models are not allowed "
+        "for this project, and no free model answered right now"
+    ),
+}
 
 
 class Broker:
@@ -71,12 +86,12 @@ class Broker:
                     "status": "cancelled" if mode == "timeout" else "running",
                 },
             )
-        if mode in {"error", "cap"}:
+        if mode in {"error", "cap", "zero_cap"}:
             return httpx.Response(
                 200,
                 json={
                     "status": "error",
-                    "error": ("daily budget cap reached" if mode == "cap" else "unavailable"),
+                    "error": CAP_TEXTS.get(mode, "unavailable"),
                 },
             )
         return httpx.Response(
@@ -158,11 +173,80 @@ async def test_uncertain_or_denied_never_starts_paid_fallback(
     assert len(fake.jobs) == 1
 
 
-async def test_cap_remains_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = Broker("cap")
-    with pytest.raises(BrokerCapError):
+@pytest.mark.parametrize("mode", ["cap", "zero_cap", "race_cap", "race_zero_cap"])
+async def test_cap_remains_terminal(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    fake = Broker(mode)
+    with pytest.raises(BrokerCapError) as caught:
         await ask(client(fake, monkeypatch))
     assert len(fake.jobs) == 1
+    assert caught.value.zero_cap is mode.endswith("zero_cap")
+
+
+@pytest.mark.parametrize("mode", ["cap", "zero_cap"])
+async def test_old_chain_tells_a_zero_cap_from_a_spent_one(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    fake = Broker("error", mode)
+    with pytest.raises(BrokerCapError) as caught:
+        await ask(client(fake, monkeypatch))
+    assert len(fake.jobs) == 2
+    assert caught.value.zero_cap is (mode == "zero_cap")
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (CAP_TEXTS["zero_cap"], "zero_cap"),
+        (CAP_TEXTS["zero_cap"].replace("$0,", "$0.50,"), "cap"),
+        (CAP_TEXTS["zero_cap"].replace("$0,", "$0.05,"), "cap"),
+        (CAP_TEXTS["cap"], "cap"),
+        ("no provider available", None),
+    ],
+)
+def test_a_fractional_cap_is_not_zero(text: str, reason: str | None) -> None:
+    assert cap_reason(text) == reason
+
+
+async def test_a_refused_screening_pass_asks_the_broker_for_one_batch_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subscription is down, the cap is zero: one batch, not one request per listing."""
+    fake = Broker("error", "zero_cap")
+    cards = [
+        Listing(
+            id=n,
+            raw_message_id=None,
+            deal_type="sell",
+            category="motorbike",
+            city="nha_trang",
+            title=f"Lead {n}",
+            summary=f"Lead {n}",
+            tg_link=f"https://t.me/c/1/{n}",
+            posted_at=datetime(2026, 12, 24, tzinfo=UTC),
+        )
+        for n in range(1, 100)
+    ]
+
+    async def unscreened(limit: int) -> list[Listing]:
+        return cards[:limit]
+
+    apply = AsyncMock()
+    screening = Screening(
+        broker=client(fake, monkeypatch), unscreened=unscreened, apply=apply, clock=lambda: 0.0
+    )
+
+    assert await screening.tick() == 0
+    assert await screening.tick() == 0
+    # The subscription attempt and the ordinary chain, both for the same first batch.
+    assert len(fake.jobs) == 2
+    apply.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["cap", "zero_cap"])
+def test_http_refusal_keeps_the_kind_of_cap(mode: str) -> None:
+    with pytest.raises(PrimaryStopped) as caught:
+        _guard(httpx.Response(503, json={"detail": CAP_TEXTS[mode]}))
+    assert caught.value.reason == mode
 
 
 async def test_timeout_confirms_cancellation_before_fallback(
