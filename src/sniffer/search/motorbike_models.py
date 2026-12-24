@@ -186,6 +186,8 @@ MOTORBIKE_MODELS: tuple[MotorbikeModel, ...] = (
     MotorbikeModel("janus", "yamaha", BODY_SCOOTER, ("janus", "янус"), 125),
     MotorbikeModel("nvx", "yamaha", BODY_SCOOTER, ("nvx",), 155),
     MotorbikeModel("sirius", "yamaha", BODY_UNDERBONE, ("sirius", "сириус"), 110),
+    # Yamaha VN standard/ABS specification: 113.7 cm³, four gears, centrifugal clutch.
+    MotorbikeModel("pg_1", "yamaha", BODY_UNDERBONE, (), 114, r"\bpg[- _]?1\b"),
     MotorbikeModel("exciter", "yamaha", BODY_MANUAL, ("exciter", "эксайтер"), 150),
     # Yamaha R15 — спортбайк с ручным сцеплением (côn tay), поэтому МЕХАНИКА, а не
     # скутер (chotot_reference: R15 в MOTORBIKE_TYPE_MANUAL). Написание — код, как

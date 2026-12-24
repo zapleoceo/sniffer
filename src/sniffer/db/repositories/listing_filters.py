@@ -12,13 +12,19 @@ from collections.abc import Collection
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ColumnElement, Integer, Numeric, Select, case, or_
+from sqlalchemy import ColumnElement, Integer, Numeric, Select, and_, case, or_
 from sqlalchemy import cast as sql_cast
 
 from sniffer.db.models import Listing, RawMessage
 from sniffer.domain.districts import PLACE_BY_SLUG
-from sniffer.domain.passport import Currency
+from sniffer.domain.passport import Category, Currency
 from sniffer.domain.public_catalog import Filters
+from sniffer.search.motorbike_models import (
+    BODY_ELECTRIC,
+    MODEL_SLUGS,
+    MOTORBIKE_MODELS,
+    TRANSMISSION_BY_BODY,
+)
 
 BOOL_FIELDS = ("furnished", "balcony")
 # attribute -> (stored text that counts as a number, lowest and highest plausible value).
@@ -43,6 +49,10 @@ def validate_filters(spec: Filters, models: Collection[str]) -> None:
             raise ValueError("Unknown district for this city; use catalog_guide.")
     if spec.model is not None and model_slug(spec.model) not in models:
         raise ValueError("Unknown catalog model slug; omit the filter to browse.")
+    if spec.motorbike_body_model_exceptions is not None and any(
+        model_slug(name) not in MODEL_SLUGS for name in spec.motorbike_body_model_exceptions
+    ):
+        raise ValueError("Unknown motorbike model exception; use catalog_guide.")
 
 
 def _number(key: str) -> ColumnElement[Any]:
@@ -84,6 +94,45 @@ def _bounds(spec: Filters) -> list[ColumnElement[bool]]:
     return conditions
 
 
+def _motorbike_body_types(
+    allowed: Collection[str], exceptions: Collection[str]
+) -> ColumnElement[bool]:
+    """Require positive evidence of a selected body and reject conflicting evidence.
+
+    Older listings often have transmission or a recognized model but no body_type.
+    A known scooter model cannot pass even if another attribute says manual.
+    Missing evidence is not a free pass, and text/title is never searched here.
+    """
+    attrs = Listing.attributes
+    explicit = attrs["body_type"].astext
+    model_body = case(
+        {entry.slug: entry.body for entry in MOTORBIKE_MODELS},
+        value=attrs["model"].astext,
+        else_=None,
+    )
+    transmission_body = case(
+        {transmission: body for body, transmission in TRANSMISSION_BY_BODY.items()},
+        value=attrs["transmission"].astext,
+        else_=None,
+    )
+    power_body = case((attrs["power"].astext == "electric", BODY_ELECTRIC), else_=None)
+    evidence = (explicit, model_body, transmission_body, power_body)
+    regular = and_(
+        or_(*(value.in_(allowed) for value in evidence)),
+        *(or_(value.is_(None), value.in_(allowed)) for value in evidence),
+    )
+    if not exceptions:
+        return and_(Listing.category == Category.MOTORBIKE, regular)
+    # An exception admits only its exact known model, never all of its body class.
+    # Conflicting evidence still rejects it, and the other strict bounds still apply.
+    named = and_(
+        attrs["model"].astext.in_([model_slug(name) for name in exceptions]),
+        model_body.is_not(None),
+        *(or_(value.is_(None), value == model_body) for value in evidence),
+    )
+    return and_(Listing.category == Category.MOTORBIKE, or_(regular, named))
+
+
 def apply_filters(query: Select[Any], spec: Filters, models: Collection[str]) -> Select[Any]:
     """Narrow `query` over listings; `source_reference_only` needs `RawMessage` joined in it."""
     validate_filters(spec, models)
@@ -110,6 +159,12 @@ def apply_filters(query: Select[Any], spec: Filters, models: Collection[str]) ->
         query = query.where(or_(Listing.source == "chotot", RawMessage.origin_kind == "forward"))
     if spec.model is not None:
         query = query.where(Listing.attributes["model"].astext == model_slug(spec.model))
+    if spec.motorbike_body_types is not None:
+        query = query.where(
+            _motorbike_body_types(
+                spec.motorbike_body_types, spec.motorbike_body_model_exceptions or []
+            )
+        )
     for key in BOOL_FIELDS:
         flag = getattr(spec, key)
         if flag is not None:

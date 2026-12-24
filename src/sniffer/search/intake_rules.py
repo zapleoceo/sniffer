@@ -44,6 +44,7 @@ from sniffer.search.vocabulary import (
     city_variants,
     model_brand,
     model_category,
+    model_engine_cc,
     model_named_in,
     model_transmission,
 )
@@ -342,6 +343,10 @@ def parse_query(text: str, *, default_city: str = "") -> Passport:
         # читала всегда (`listing_cc_values`), сторона клиента — нет; асимметрия
         # и была дефектом. У модели с объёмом в таблице (скутеры: «Lead — это
         # 110») ничего не меняется: там объём известен и прижатого числа нет.
+        if "engine_cc" not in attributes and model == "pg_1":
+            # The exact PG-1 model has 113.7 cc (rounded to the integer contract).
+            # Other model families are not exact and must not supply a default.
+            attributes["engine_cc"] = model_engine_cc(model)
         if "engine_cc" not in attributes:
             glued = cc_glued_to_name(query, model)
             if glued is not None:
