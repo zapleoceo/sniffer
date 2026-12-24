@@ -12,16 +12,18 @@ from collections.abc import Collection
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ColumnElement, Integer, Numeric, Select, and_, case, or_
+from sqlalchemy import ColumnElement, Integer, Numeric, Select, and_, case, false, func, not_, or_
 from sqlalchemy import cast as sql_cast
 
 from sniffer.db.models import Listing, RawMessage
 from sniffer.domain.districts import PLACE_BY_SLUG
 from sniffer.domain.motorbike_models import (
     BODY_ELECTRIC,
+    BODY_TYPES,
     MODEL_SLUGS,
     MOTORBIKE_MODELS,
     TRANSMISSION_BY_BODY,
+    body_name_pattern,
 )
 from sniffer.domain.passport import Category, Currency
 from sniffer.domain.public_catalog import Filters
@@ -94,14 +96,29 @@ def _bounds(spec: Filters) -> list[ColumnElement[bool]]:
     return conditions
 
 
+def _names_body(body: str) -> ColumnElement[bool]:
+    """Does the stored model or the title name a motorbike of this body?"""
+    text = func.lower(
+        func.concat_ws(" ", Listing.attributes["brand"].astext, Listing.attributes["model"].astext)
+        + " "
+        + Listing.title
+    )
+    pattern = body_name_pattern(body)
+    if pattern is None:
+        return false()
+    # Python spells a word boundary `\\b`; in Postgres that is a backspace and `\\y` is right.
+    return func.translate(text, "_-", "  ").op("~")(pattern.replace(r"\b", r"\y"))
+
+
 def _motorbike_body_types(
     allowed: Collection[str], exceptions: Collection[str]
 ) -> ColumnElement[bool]:
     """Require positive evidence of a selected body and reject conflicting evidence.
 
-    Older listings often have transmission or a recognized model but no body_type.
-    A known scooter model cannot pass even if another attribute says manual.
-    Missing evidence is not a free pass, and text/title is never searched here.
+    Positive evidence is the body itself or a model that has only that body, named in the
+    stored model or the title. The gearbox alone proves nothing: it is read from free text,
+    where "serviced by a mechanic" once made a Suzuki scooter "manual". It can only reject.
+    Missing evidence is not a free pass.
     """
     attrs = Listing.attributes
     explicit = attrs["body_type"].astext
@@ -116,21 +133,38 @@ def _motorbike_body_types(
         else_=None,
     )
     power_body = case((attrs["power"].astext == "electric", BODY_ELECTRIC), else_=None)
-    evidence = (explicit, model_body, transmission_body, power_body)
+    stated = (explicit, model_body, transmission_body, power_body)
+    named = {body: _names_body(body) for body in BODY_TYPES}
+
+    def agrees(bodies: Collection[str]) -> ColumnElement[bool]:
+        return and_(
+            *(or_(value.is_(None), value.in_(bodies)) for value in stated),
+            *(not_(found) for body, found in named.items() if body not in bodies),
+        )
+
     regular = and_(
-        or_(*(value.in_(allowed) for value in evidence)),
-        *(or_(value.is_(None), value.in_(allowed)) for value in evidence),
+        or_(
+            *(value.in_(allowed) for value in (explicit, model_body, power_body)),
+            *(named[body] for body in allowed),
+        ),
+        agrees(allowed),
     )
     if not exceptions:
         return and_(Listing.category == Category.MOTORBIKE, regular)
     # An exception admits only its exact known model, never all of its body class.
     # Conflicting evidence still rejects it, and the other strict bounds still apply.
-    named = and_(
-        attrs["model"].astext.in_([model_slug(name) for name in exceptions]),
-        model_body.is_not(None),
-        *(or_(value.is_(None), value == model_body) for value in evidence),
+    slugs = {model_slug(name) for name in exceptions}
+    exact = or_(
+        *(
+            and_(
+                func.translate(attrs["model"].astext, "- ", "__") == entry.slug,
+                agrees([entry.body]),
+            )
+            for entry in MOTORBIKE_MODELS
+            if entry.slug in slugs
+        )
     )
-    return and_(Listing.category == Category.MOTORBIKE, or_(regular, named))
+    return and_(Listing.category == Category.MOTORBIKE, or_(regular, exact))
 
 
 def apply_filters(query: Select[Any], spec: Filters, models: Collection[str]) -> Select[Any]:
