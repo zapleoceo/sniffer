@@ -109,7 +109,7 @@ _BEFORE = (
         INSTALMENT,
         _before(
             r"рассрочк\w*|взнос\w*|кредит\w*|instal?lments?|down\s*payment|"
-            r"trả\s+(?:góp|trước)|đưa\s+trước",
+            r"trả\s+(?:góp|trước)|(?:đưa|thanh\s+toán)\s+trước",
             2,
         ),
     ),

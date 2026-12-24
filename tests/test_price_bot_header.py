@@ -11,7 +11,7 @@ from decimal import Decimal
 import pytest
 
 from sniffer.domain import price_roles as roles
-from sniffer.domain.prices import parse_price
+from sniffer.domain.prices import parse_price, price_hint
 from sniffer.domain.records import Listing
 from sniffer.domain.text_clean import clean_text
 from sniffer.pipeline.correct_price import correct_price
@@ -116,6 +116,8 @@ def test_emoji_digits_join_only_inside_one_number(written: str, cleaned: str) ->
         ("Студия у моря\n8.500.000 (залог)", None),
         ("Студия у моря\n8.500.000 — депозит", None),
         ("Студия у моря\nзалог 8.500.000 (контракт 6 мес)", None),
+        ("Студия\nДепозит\n10.000.000 (договор 6 мес)", None),
+        ("Студия\nЗалог 1 мес\n9.000.000 (договор 6 мес)", 9_000_000),
         ("Сниму студию\nбюджет 8.500.000 (контракт 6 мес)", None),
         ("Студия\n0️⃣9️⃣0️⃣⚪️5️⃣1️⃣2️⃣⚪️3️⃣4️⃣5️⃣ (контракт 6 мес)", None),
         ("Студия\n1️⃣ 500 000 ₫ уборка\n2️⃣ 700 000 ₫ интернет", None),
@@ -146,6 +148,46 @@ def test_the_header_yields_to_the_text(
     category: str, deal: str, text: str, price: int | None
 ) -> None:
     assert read(text, category, deal) == price
+
+
+@pytest.mark.parametrize(
+    ("text", "price"),
+    [
+        ("💰 200 000 ₫\n\nПродам стул 200 донгов", 200_000),
+        ("💰 600 000 ₫\n\nСтол складной 120/60\nСостояние отличное\n600 внд", 600_000),
+        ("💰 60 000 ₫\n\nНовые шорты, дышащая ткань 60 донгов", 60_000),
+        ("💰 70 000 ₫\n\nПродам:\n1) Весы - 70 донгов\n2) Кабель 10м - 70 донгов", 70_000),
+    ],
+)
+def test_a_header_confirms_thousands_left_out_by_the_seller(text: str, price: int) -> None:
+    assert price_hint(text)[1] == price
+
+
+RENT_IN_FULL = """💰 15 500 000 ₫/мес
+Сдаётся квартира. За 15.500.000+залог 1 мес. К/у около 2,5 млн в месяц"""
+
+
+def test_a_header_written_in_full_in_the_text_stays_the_rent() -> None:
+    assert read(RENT_IN_FULL) == 15_500_000
+    assert correct_price(card(15_500_000, "apartment", "rent_out"), RENT_IN_FULL) is None
+
+
+@pytest.mark.parametrize("fee", ["залог 20.000.000", "20.000.000 — депозит"])
+def test_a_fee_does_not_confirm_the_header(fee: str) -> None:
+    assert read(f"💰 20 000 000 ₫/мес\nСтудия за 9 млн\n{fee}") == 9_000_000
+
+
+@pytest.mark.parametrize(
+    ("text", "price"),
+    [
+        ("Bán nhà 3ty2, thanh toán trước 900 triệu", 3_200_000_000),
+        ("Bán nhà 3tỷ250, trả trước 900 triệu", 3_250_000_000),
+        ("Bán nhà, thanh toán trước 900 triệu", None),
+        ("Bán nhà 5tỷ2PN", None),
+    ],
+)
+def test_a_down_payment_is_not_the_price_of_a_house(text: str, price: int | None) -> None:
+    assert read(text, "house", "sell") == price
 
 
 def test_a_stored_header_sum_gives_way_to_the_price_of_the_text() -> None:

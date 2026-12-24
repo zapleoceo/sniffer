@@ -154,6 +154,7 @@ class _Around:
     source: str
     alone: bool
     period: str | None
+    under_fee: bool = False
 
 
 def _split(before: str) -> tuple[str, str]:
@@ -196,13 +197,22 @@ def _is_alone(line: str, match: re.Match[str]) -> bool:
     return _LETTERS_RE.search(rest) is None
 
 
-def _around(line: str, match: re.Match[str], end: int, *, carried: bool) -> _Around:
+def _around(
+    line: str, match: re.Match[str], end: int, *, carried: bool, under_fee: bool = False
+) -> _Around:
     before = line[max(0, match.start() - _WINDOW) : match.start()]
     lead, segment = _split(before)
     post = line[end : end + 60]
     source = _source(lead, segment, carried=carried)
     return _Around(
-        before, lead, segment, post, source, _is_alone(line, match), _period(segment, post)
+        before,
+        lead,
+        segment,
+        post,
+        source,
+        _is_alone(line, match),
+        _period(segment, post),
+        under_fee,
     )
 
 
@@ -284,8 +294,30 @@ def _bargained(ctx: _Around) -> bool:
 
 
 def _with_terms(ctx: _Around) -> bool:
-    """С суммы начинается фраза, а за ней условия аренды: «7 000 000 (деп 1, контракт 3 мес)»."""
-    return not ctx.segment.strip() and _TERMS_RE.match(ctx.post) is not None
+    """С суммы начинается фраза, а за ней условия аренды: «7 000 000 (деп 1, контракт 3 мес)».
+
+    Под строкой «Депозит» стоит сам депозит.
+    """
+    return not ctx.under_fee and not ctx.segment.strip() and _TERMS_RE.match(ctx.post) is not None
+
+
+def _confirms(line: str, match: re.Match[str]) -> set[int]:
+    """Сумма без единицы, которую текст называет, а шапка бота могла повторить верно.
+
+    «200 донгов» — продавец опустил тысячи, и стул стоит 200 000, а не 200 миллионов;
+    «за 15.500.000+залог» — выписано целиком, хотя ценой без метки не считается.
+    Залог, сбор и сумма с чужой ролью шапку не подтверждают.
+    """
+    figure = numbers(match)
+    if figure is None or match.group("unit"):
+        return set()
+    ctx = _around(line, match, figure.end, carried=False)
+    code = currency_code(match.group("cur") or match.group("pcur"))
+    if _rejected(ctx, None, code) or _role(ctx, second=False) is not None:
+        return set()
+    if code == "VND" and figure.low < 1_000:
+        return {round(figure.low * 1_000)}
+    return {round(figure.low)} if is_round_millions(match.group("lo")) else set()
 
 
 def _spare_ok(ctx: _Around) -> bool:
@@ -337,13 +369,13 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     return None
 
 
-def _fact(line: str, match: re.Match[str], *, carried: bool) -> PriceFact | None:
+def _fact(line: str, match: re.Match[str], *, carried: bool, under_fee: bool) -> PriceFact | None:
     figure = numbers(match)
     if figure is None:
         return None
     # Контекст «после» считается от конца записи суммы, а не от конца совпадения:
     # хвост, не ставший частью суммы («15 млн 500 метров»), — уже слова вокруг неё.
-    ctx = _around(line, match, figure.end, carried=carried)
+    ctx = _around(line, match, figure.end, carried=carried, under_fee=under_fee)
     unit, written = match.group("unit"), match.group("cur") or match.group("pcur")
     code = currency_code(written)
     role = _role(ctx, second=figure.start > match.start("lo"))
@@ -403,7 +435,8 @@ def read_amounts(text: str) -> list[PriceFact]:
     found: list[PriceFact] = []
     header: list[PriceFact] = []
     first = True
-    carried = False
+    carried = under_fee = False
+    named: set[int] = set()
     cleaned = expand_compact(clean_text(text[:_MAX_TEXT]))
     for line in cleaned.splitlines():
         if len(line) <= _WINDOW and AGGREGATOR_LINE_RE.match(line):
@@ -414,7 +447,7 @@ def read_amounts(text: str) -> list[PriceFact]:
         here = [
             fact
             for match in islice(AMOUNT_RE.finditer(line), _MAX_PER_LINE)
-            if (fact := _fact(line, match, carried=carried)) is not None
+            if (fact := _fact(line, match, carried=carried, under_fee=under_fee)) is not None
         ]
         # Сумма, которую отверг и словарь сборов (пустой `raw`), метку списку не продлевает.
         priced = any(fact.raw for fact in here)
@@ -422,9 +455,14 @@ def read_amounts(text: str) -> list[PriceFact]:
             here = [replace(fact, role=BOT_SUM) for fact in here]
         elif first and BOT_HEADER_RE.match(line):
             header, here = here, []
+        elif header:
+            for match in islice(AMOUNT_RE.finditer(line), _MAX_PER_LINE):
+                named |= _confirms(line, match)
         first = first and not line.strip()
         found.extend(here)
         stripped = BOUNDARY_RE.sub(" ", line).strip()
+        if stripped:
+            under_fee = OTHER_BEFORE_RE.match(stripped) is not None
         if stripped and not priced:
             # Метка над списком — строка без цифр: «Цены:», «Условия аренды:».
             # Строка с цифрами, чью сумму отбросил контекст («Плата за
@@ -434,10 +472,12 @@ def read_amounts(text: str) -> list[PriceFact]:
                 and not _DIGIT_RE.search(stripped)
                 and not INCLUDED_RE.search(stripped)
             )
-    return _echoes(header, found, areas_as_money(cleaned) if header else set()) + found
+    return _echoes(header, found, areas_as_money(cleaned) if header else set(), named) + found
 
 
-def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> list[PriceFact]:
+def _echoes(
+    header: list[PriceFact], body: list[PriceFact], areas: set[int], named: set[int]
+) -> list[PriceFact]:
     """Шапка бота «💰 23 500 000 ₫», повторившая из текста сумму с известной чужой ролью.
 
     Или принявшая за деньги площадь (`areas`): 24.12.2026 так стояли десятки квартир, где
@@ -449,6 +489,7 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
 
     Сумму, которую текст ценой не повторил, помечаем ``header``: бот складывает в шапку и
     доход, и пробег, поэтому она уступает любой цене самого текста (`prices._tiers`).
+    ``named`` — суммы, которые текст назвал без единицы (`_confirms`): они её подтверждают.
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
@@ -457,7 +498,7 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
         replace(
             fact,
             role=roles.get(fact.amount),
-            source=fact.source if fact.amount in priced else HEADER,
+            source=fact.source if fact.amount in priced | named else HEADER,
         )
         for fact in header
     ]
