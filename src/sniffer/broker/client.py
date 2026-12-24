@@ -21,7 +21,7 @@ from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
 from sniffer.broker.output import InvalidOutput, OutputReason, check_schema, parse_object
 from sniffer.broker.pins import pinned_model
-from sniffer.broker.primary import CAP_ERROR, PrimaryStopped, attempt, cap_reason
+from sniffer.broker.primary import CAP_ERROR, PrimaryStopped, attempt, cap_reason, withdraw
 from sniffer.config import get_settings
 
 log = structlog.get_logger(__name__)
@@ -316,8 +316,18 @@ class BrokerClient:
         return result
 
     async def _run(self, capability: str, payload: dict[str, Any]) -> BrokerResult:
-        job_id = await self._submit(capability, payload)
-        return await self._poll(job_id)
+        submit = asyncio.ensure_future(self._submit(capability, payload))
+        try:
+            return await self._poll(await asyncio.shield(submit))
+        except asyncio.CancelledError:
+            await withdraw(
+                self._client,
+                self._base_url,
+                {"X-Project-Key": self._key},
+                submit,
+                self._settings.broker_primary_cancel_timeout_s,
+            )
+            raise
 
     async def structured(
         self,

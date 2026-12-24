@@ -7,8 +7,11 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import httpx
+import structlog
 
 from sniffer.broker.agent import agent_headers
+
+log = structlog.get_logger(__name__)
 
 # Брокер начинает этим текстом отказ, когда платный путь проекту закрыт.
 CAP_ERROR = "daily budget cap reached"
@@ -40,6 +43,31 @@ def _guard(response: httpx.Response) -> None:
         raise PrimaryStopped("access")
 
 
+async def _submit(
+    client: httpx.AsyncClient,
+    base_url: str,
+    headers: dict[str, str],
+    capability: str,
+    payload: dict[str, Any],
+) -> int | None:
+    """The job id; None is an explicit admission rejection, before a job was created."""
+    response = await client.post(
+        f"{base_url}/v1/jobs",
+        params={"capability": capability},
+        headers={**headers, **agent_headers(payload["labels"]), "Idempotency-Key": str(uuid4())},
+        json=payload,
+    )
+    _guard(response)
+    if response.status_code in {400, 404, 422, 429, 503}:
+        return None
+    if response.status_code != 202:
+        raise PrimaryStopped("uncertain")
+    value = response.json().get("job_id")
+    if type(value) is not int or value <= 0:
+        raise PrimaryStopped("uncertain")
+    return value
+
+
 async def attempt(
     client: httpx.AsyncClient,
     base_url: str,
@@ -57,28 +85,13 @@ async def attempt(
     """
     headers = {"X-Project-Key": key}
     job_id: int | None = None
+    # Shielded: a caller that goes away mid-submit still needs the id to withdraw the job.
+    submit = asyncio.ensure_future(_submit(client, base_url, headers, capability, payload))
     try:
         async with asyncio.timeout(timeout_s):
-            response = await client.post(
-                f"{base_url}/v1/jobs",
-                params={"capability": capability},
-                headers={
-                    **headers,
-                    **agent_headers(payload["labels"]),
-                    "Idempotency-Key": str(uuid4()),
-                },
-                json=payload,
-            )
-            _guard(response)
-            # These are explicit admission rejections, before a job was created.
-            if response.status_code in {400, 404, 422, 429, 503}:
+            job_id = await asyncio.shield(submit)
+            if job_id is None:
                 return None
-            if response.status_code != 202:
-                raise PrimaryStopped("uncertain")
-            value = response.json().get("job_id")
-            if type(value) is not int or value <= 0:
-                raise PrimaryStopped("uncertain")
-            job_id = value
             while True:
                 response = await client.get(f"{base_url}/v1/jobs/{job_id}", headers=headers)
                 _guard(response)
@@ -100,18 +113,49 @@ async def attempt(
         if job_id is None:
             # The submit may have reached Broker. Never resubmit or start a paid
             # fallback without a job id with which to resolve that uncertainty.
+            submit.cancel()
             raise PrimaryStopped("uncertain") from None
-    except asyncio.CancelledError as cancelled:
-        if job_id is not None:
-            try:
-                await cancel_job(client, base_url, headers, job_id, cancel_timeout_s)
-            except PrimaryStopped as exc:
-                # Preserve caller cancellation, with the unresolved job noted.
-                raise cancelled from exc
+    except asyncio.CancelledError:
+        await withdraw(client, base_url, headers, submit, cancel_timeout_s)
         raise
     # A known job must become terminal before the old route may start. A mere
     # cancel_requested means the CLI can still be running and is insufficient.
-    return await cancel_job(client, base_url, headers, job_id, cancel_timeout_s)
+    stopping = asyncio.ensure_future(
+        cancel_job(client, base_url, headers, job_id, cancel_timeout_s)
+    )
+    try:
+        return await asyncio.shield(stopping)
+    except asyncio.CancelledError:
+        # The cancel request itself is not torn off half-way; it has its own deadline.
+        await asyncio.gather(stopping, return_exceptions=True)
+        raise
+
+
+async def withdraw(
+    client: httpx.AsyncClient,
+    base_url: str,
+    headers: dict[str, str],
+    submit: asyncio.Future[int | None] | asyncio.Future[int],
+    timeout_s: float,
+) -> None:
+    """Cancel the job of a caller that is itself cancelled (shutdown, its own deadline).
+
+    A submit still in flight is awaited first: its job would otherwise live on at the broker
+    with nobody to read it. Nothing starts after this, so the terminal state is not awaited.
+    Never raises on failure: the caller must go on with its own cancellation.
+    """
+    job_id: int | None = None
+    try:
+        async with asyncio.timeout(timeout_s):
+            job_id = await submit
+            if job_id is None:
+                return
+            response = await client.post(f"{base_url}/v1/jobs/{job_id}/cancel", headers=headers)
+            response.raise_for_status()
+    except Exception as exc:
+        log.warning("broker.withdraw_unconfirmed", job_id=job_id, kind=type(exc).__name__)
+    else:
+        log.info("broker.job_withdrawn", job_id=job_id)
 
 
 async def cancel_job(

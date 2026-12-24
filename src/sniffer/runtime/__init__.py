@@ -8,7 +8,14 @@
 from __future__ import annotations
 
 from sniffer.runtime.logs import setup_logging
-from sniffer.runtime.service import Service, idle_loop, run_service, serve, sleep_or_stop
+from sniffer.runtime.service import (
+    Service,
+    idle_loop,
+    run_service,
+    serve,
+    sleep_or_stop,
+    until_stopped,
+)
 
 __all__ = [
     "Service",
@@ -17,4 +24,5 @@ __all__ = [
     "serve",
     "setup_logging",
     "sleep_or_stop",
+    "until_stopped",
 ]
