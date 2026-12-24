@@ -81,6 +81,7 @@ from sniffer.domain.text_clean import clean_text
 _WINDOW = 200
 _MAX_TEXT = 6_000
 _MAX_PER_LINE = 60
+HEADER = "header"
 _LETTERS_RE = re.compile(r"[^\W\d_]")
 _NOISE_RE = re.compile(r"#\w+|<[^>]*>")
 _HASHTAG_RE = re.compile(r"#[\w-]+")
@@ -92,6 +93,15 @@ _BARGAIN_RE = re.compile(
     re.IGNORECASE,
 )
 _FOREIGN_SIGN_RE = re.compile(r"\s*[\U000020a0-\U000020bf]")
+# «7 000 000 (деп 1, контракт 3–6 мес)»: сразу за суммой идут условия аренды — залог в
+# месяцах или срок договора. Залог суммой («залог 5 млн») и слово без числа ничего не
+# доказывают: «5.000.000 (залог)» — сам залог.
+_COUNT = r"\s*[:—–-]?\s*(?:(?:от|на|min|from|for|từ)\s+)?\d{1,2}(?:\s*[-–—]\s*\d{1,2})?"
+_TERMS_RE = re.compile(
+    r"\s*[(,|—–-]\s*(?:деп(?:озит)?|залог|deposit|cọc|контракт|договор|contract|hợp\s+đồng)"
+    rf"{_COUNT}\s*(?:мес|month|tháng|[,;)|]|$)",
+    re.IGNORECASE,
+)
 _LABELED = frozenset({"label", "weak", "inline"})
 
 
@@ -102,7 +112,8 @@ class PriceFact:
     ``source`` — сила пометки: ``label`` («Цена:», «Аренда» в начале фразы),
     ``weak`` (метка и слова без двоеточия), ``inline`` (метка в середине фразы:
     «Прошёл ТО стоимостью 4,2 млн»), ``money`` (значок денег перед суммой),
-    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами и торг, см. `_bare_number`).
+    ``text`` (сумма без пометки), ``digits`` (миллионы цифрами, а за ними торг или условия
+    аренды, см. `_bare_number`), ``header`` (шапка бота, которую текст не повторил).
     ``bare`` — число без единицы и валюты, слишком малое для донгов («Цена 19.500»):
     ``value`` хранит его как написано, а масштаб выбирают границы правдоподобия.
 
@@ -272,6 +283,11 @@ def _bargained(ctx: _Around) -> bool:
     return not ctx.segment.strip() and _BARGAIN_RE.match(ctx.post) is not None
 
 
+def _with_terms(ctx: _Around) -> bool:
+    """С суммы начинается фраза, а за ней условия аренды: «7 000 000 (деп 1, контракт 3 мес)»."""
+    return not ctx.segment.strip() and _TERMS_RE.match(ctx.post) is not None
+
+
 def _spare_ok(ctx: _Around) -> bool:
     """Запись с лишней единицей названа ценой: «Цена 9.000 млн» или строка из одной суммы.
 
@@ -287,7 +303,8 @@ def _spare_ok(ctx: _Around) -> bool:
 
 def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
     """Число без единицы и валюты: ``price``, ``small`` (цена в сокращении),
-    ``digits`` (миллионы выписаны полностью, и о них торгуются) или ``None``.
+    ``digits`` (миллионы выписаны полностью, и о них торгуются или за ними условия аренды)
+    или ``None``.
 
     Не год, не этаж, не телефон и не номер: без метки порог выше, потому что
     нечем отличить цену от «2025». «Цена 19.500» у байка и «Цена 8.5» у квартиры —
@@ -307,7 +324,8 @@ def _bare_number(match: re.Match[str], amount: int, ctx: _Around) -> str | None:
         return None
     periodic = _period("", ctx.post) is not None
     if ctx.source == "text" and not (ctx.alone or periodic):
-        return "digits" if is_round_millions(match.group("lo")) and _bargained(ctx) else None
+        offered = _bargained(ctx) or _with_terms(ctx)
+        return "digits" if is_round_millions(match.group("lo")) and offered else None
     if (1_000_000 if ctx.source == "text" and not periodic else 100_000) <= amount < 2_000_000_000:
         return "price"
     if amount >= 100_000:
@@ -428,8 +446,18 @@ def _echoes(header: list[PriceFact], body: list[PriceFact], areas: set[int]) -> 
     Бот вынимает сумму из того же текста и роли её не знает. Если ту же сумму текст
     называет и ценой, шапка права. Залог роли не имеет (`price_roles`) и шапку не
     опровергает: он часто равен месяцу аренды.
+
+    Сумму, которую текст ценой не повторил, помечаем ``header``: бот складывает в шапку и
+    доход, и пробег, поэтому она уступает любой цене самого текста (`prices._tiers`).
     """
     priced = {fact.amount for fact in body if fact.role is None}
     disclaimed = {fact.amount for fact in body if fact.role is not None} - priced
     roles = dict.fromkeys(areas - priced, BOT_AREA) | dict.fromkeys(disclaimed, BOT_ECHO)
-    return [replace(fact, role=roles.get(fact.amount)) for fact in header]
+    return [
+        replace(
+            fact,
+            role=roles.get(fact.amount),
+            source=fact.source if fact.amount in priced else HEADER,
+        )
+        for fact in header
+    ]

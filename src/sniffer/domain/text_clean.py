@@ -20,7 +20,20 @@ import unicodedata
 # эмодзи. Диапазоны записаны 8-значными escape: короткая форма `\uXXXX` в
 # редакторах и генераторах превращается в сам символ, и класс перестаёт читаться.
 _SYMBOL = r"[\U00002190-\U00002bff\U0001f000-\U0001faff]"
+_CAP = r"\d\U0000fe0f?\U000020e3"
 _KEYCAP_RE = re.compile(r"(\d)\U0000fe0f?\U000020e3")
+# «7️⃣ ⚪️ 0️⃣0️⃣0️⃣ ⚪️ 0️⃣0️⃣0️⃣»: значок с пробелами вокруг разделяет разряды, только когда за ним
+# ровно три цифры-эмодзи. Между обычными цифрами («3 🔹 100») он может разделять что угодно.
+_GROUP_SPACED_RE = re.compile(
+    rf"(?<=\U000020e3)[ \t]*{_SYMBOL}\U0000fe0f?[ \t]*(?=(?:{_CAP}){{3}}(?!{_CAP}))"
+)
+# «1️⃣ 500 000 ₫ — чистка»: одна цифра-эмодзи в начале строки перед обычным числом — номер
+# пункта. Слитая с суммой, она дала бы 1 500 000.
+_LIST_MARK_RE = re.compile(
+    rf"^([ \t]*)(\d)\U0000fe0f?\U000020e3[.)]?(?:[ \t]+|[ \t]*{_SYMBOL}\U0000fe0f?[ \t]*)"
+    r"(?=[1-9](?!\U0000fe0f?\U000020e3))",
+    re.MULTILINE,
+)
 _BETWEEN_DIGITS_RE = re.compile(rf"(?<=\d){_SYMBOL}\U0000fe0f?(?=\d)")
 _ZERO_WIDTH_RE = re.compile(r"[\U0000200b-\U0000200d\U00002060\U0000feff]")
 _LOOKALIKE_RE = re.compile(r"(?<!\w)\d[\dОоOo.,]{1,12}[\dОоOo](?!\w)")
@@ -42,6 +55,8 @@ def clean_text(text: str) -> str:
     text = unicodedata.normalize("NFKC", text)
     text = _ZERO_WIDTH_RE.sub("", text)
     text = text.replace("[", " ").replace("]", " ")  # «Цена: [ 53.000.000 ] VND»
+    text = _LIST_MARK_RE.sub(r"\1\2 · ", text)
+    text = _GROUP_SPACED_RE.sub(" ", text)
     text = _KEYCAP_RE.sub(r"\1", text)
     text = _BETWEEN_DIGITS_RE.sub(" ", text)
     return _LOOKALIKE_RE.sub(_zeroed, text)
