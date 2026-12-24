@@ -412,6 +412,65 @@ async def test_failures_retry_finitely_with_cap_deferred_to_utc_midnight(
     assert 1 <= kwargs["retry_seconds"] <= 86400
 
 
+def _near(moment: datetime | None, expected: datetime) -> bool:
+    return moment is not None and abs((moment - expected).total_seconds()) < 60
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("zero", [True, False])
+async def test_only_a_spent_cap_waits_for_utc_midnight(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, zero: bool, grouped: bool
+) -> None:
+    repo, sessions, _ = storage
+    monkeypatch.setattr(collector, "_cap_delay", lambda: 40_000)
+    error: Exception = BrokerCapError(zero_cap=zero)
+    if grouped:
+        error = ExceptionGroup("task group", [error])
+    cap_reply, failure_reply = AsyncMock(return_value=1), AsyncMock()
+    worker = collector.Collector(
+        sessions=sessions,
+        work=AsyncMock(side_effect=error),
+        cap_reply=cap_reply,
+        failure_reply=failure_reply,
+    )
+
+    assert await worker.tick() == 1
+
+    delay = 3600 if zero else 40_000
+    assert repo.fail.await_args.args[2] == ("zero_budget_cap" if zero else "budget_cap")
+    assert repo.fail.await_args.kwargs["retry_seconds"] == delay
+    assert _near(worker._capped_until, datetime.now(UTC) + timedelta(seconds=delay))
+    cap_reply.assert_awaited_once_with(LEASE)
+    failure_reply.assert_not_awaited()
+    # No hot retry: the rest of this pass claims nothing.
+    assert await worker.tick() == 0
+    assert repo.claim.await_count == 1
+
+
+@pytest.mark.parametrize(("code", "delay"), [("zero_budget_cap", 3600), ("budget_cap", 40_000)])
+async def test_reply_recovery_keeps_the_kind_of_cap(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, code: str, delay: int
+) -> None:
+    repo, sessions, _ = storage
+    monkeypatch.setattr(collector, "_cap_delay", lambda: 40_000)
+    cap_reply = AsyncMock(side_effect=[RuntimeError("database unavailable"), None])
+    work = AsyncMock(side_effect=BrokerCapError(zero_cap=code == "zero_budget_cap"))
+    worker = collector.Collector(sessions=sessions, work=work, cap_reply=cap_reply)
+
+    await worker.tick()
+    stored = repo.fail.await_args.args[2]
+    assert stored == f"reply_failed_{code}"
+    assert repo.fail.await_args.kwargs["retry_seconds"] == 300
+    repo.claim_reply.return_value = CollectionLease(
+        LEASE.id, LEASE.token, LEASE.scope, LEASE.attempts, LEASE.deadline_at, stored
+    )
+    await worker.tick()
+
+    assert repo.release_after_reply.await_args.args[2] == code
+    assert repo.release_after_reply.await_args.kwargs["retry_seconds"] == delay
+    assert work.await_count == 1
+
+
 async def test_collection_failure_still_queues_a_client_answer(storage: Storage) -> None:
     _, sessions, _ = storage
     failure_reply = AsyncMock(return_value=1)

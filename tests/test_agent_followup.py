@@ -108,3 +108,5 @@ async def test_budget_cap_answer_never_calls_the_agent(
     search.assert_not_awaited()
     payload = repository.queue_reply.await_args_list[0].args[3]
     assert "не удалось проверить" in render(payload)
+    # The same answer serves a zero cap, so it must not promise a time.
+    assert not any(word in render(payload).lower() for word in ("полноч", "00:00", "utc", "завтра"))

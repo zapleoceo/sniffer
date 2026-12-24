@@ -10,11 +10,22 @@ import httpx
 import pytest
 
 from sniffer.broker.client import BrokerCapError, BrokerClient, BrokerError, BrokerResult
+from sniffer.broker.primary import PrimaryStopped, _guard
 from sniffer.config import Settings
 
 TERRA: Final = "codex-sub/gpt-6.1-terra"
 LITE = "gemini/gemini-3.5-flash-lite"
 SCHEMA = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+
+# The broker's own texts (AIbroker, llm_service.cap_message).
+CAP_TEXTS = {
+    "cap": "daily budget cap reached — retry after 00:00 UTC",
+    "zero_cap": (
+        "daily budget cap reached: the cap is $0, so paid models are not allowed "
+        "for this project, and no free model answered right now"
+    ),
+}
 
 
 class Broker:
@@ -71,12 +82,12 @@ class Broker:
                     "status": "cancelled" if mode == "timeout" else "running",
                 },
             )
-        if mode in {"error", "cap"}:
+        if mode in {"error", "cap", "zero_cap"}:
             return httpx.Response(
                 200,
                 json={
                     "status": "error",
-                    "error": ("daily budget cap reached" if mode == "cap" else "unavailable"),
+                    "error": CAP_TEXTS.get(mode, "unavailable"),
                 },
             )
         return httpx.Response(
@@ -158,11 +169,31 @@ async def test_uncertain_or_denied_never_starts_paid_fallback(
     assert len(fake.jobs) == 1
 
 
-async def test_cap_remains_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = Broker("cap")
-    with pytest.raises(BrokerCapError):
+@pytest.mark.parametrize("mode", ["cap", "zero_cap", "race_cap", "race_zero_cap"])
+async def test_cap_remains_terminal(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    fake = Broker(mode)
+    with pytest.raises(BrokerCapError) as caught:
         await ask(client(fake, monkeypatch))
     assert len(fake.jobs) == 1
+    assert caught.value.zero_cap is mode.endswith("zero_cap")
+
+
+@pytest.mark.parametrize("mode", ["cap", "zero_cap"])
+async def test_old_chain_tells_a_zero_cap_from_a_spent_one(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    fake = Broker("error", mode)
+    with pytest.raises(BrokerCapError) as caught:
+        await ask(client(fake, monkeypatch))
+    assert len(fake.jobs) == 2
+    assert caught.value.zero_cap is (mode == "zero_cap")
+
+
+@pytest.mark.parametrize("mode", ["cap", "zero_cap"])
+def test_http_refusal_keeps_the_kind_of_cap(mode: str) -> None:
+    with pytest.raises(PrimaryStopped) as caught:
+        _guard(httpx.Response(503, json={"detail": CAP_TEXTS[mode]}))
+    assert caught.value.reason == mode
 
 
 async def test_timeout_confirms_cancellation_before_fallback(

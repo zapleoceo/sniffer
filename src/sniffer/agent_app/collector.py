@@ -31,6 +31,8 @@ from sniffer.runtime.service import Service, run_service, sleep_or_stop
 log = structlog.get_logger(__name__)
 Process = Callable[[CollectionLease], Awaitable[dict[str, int]]]
 Reply = Callable[[CollectionLease], Awaitable[int]]
+# Имена оканчиваются одинаково: по окончанию выбирается ответ без вызова брокера.
+CAP_CODE, ZERO_CAP_CODE = "budget_cap", "zero_budget_cap"
 
 
 class Collector:
@@ -88,9 +90,11 @@ class Collector:
                 # A disabled workflow must never invoke marketplace failure replies.
                 error_code, delay = str(unavailable), 86400
             else:
+                cap_code = _cap_code(exc)
+                failure = cap_code or "collection_failed"
                 try:
                     async with asyncio.timeout(70):
-                        reply = self._cap_reply if _has_cap(exc) else self._failure_reply
+                        reply = self._cap_reply if cap_code else self._failure_reply
                         await reply(lease)
                 except Exception as reply_exc:
                     log.exception(
@@ -98,17 +102,13 @@ class Collector:
                         task_id=lease.id,
                         kind=type(reply_exc).__name__,
                     )
-                    error_code = (
-                        "reply_failed_budget_cap"
-                        if _has_cap(exc)
-                        else "reply_failed_collection_failed"
-                    )
-                    delay = 300
+                    error_code, delay = f"reply_failed_{failure}", 300
                 else:
-                    error_code = "budget_cap" if _has_cap(exc) else "collection_failed"
-                    delay = _cap_delay() if _has_cap(exc) else 3600
-                if _has_cap(exc):
-                    self._capped_until = datetime.now(UTC) + timedelta(seconds=_cap_delay())
+                    error_code, delay = failure, _retry_delay(failure)
+                if cap_code:
+                    self._capped_until = datetime.now(UTC) + timedelta(
+                        seconds=_retry_delay(cap_code)
+                    )
             await self._fail(lease, error_code, delay=delay)
         return 1
 
@@ -124,10 +124,11 @@ class Collector:
 
     async def retry_failure_reply(self, lease: CollectionLease) -> None:
         error_code = lease.error_code or "reply_failed_collection_failed"
-        original_error = "budget_cap" if error_code.endswith("budget_cap") else "collection_failed"
+        capped = error_code.endswith(CAP_CODE)
+        original_error = error_code.removeprefix("reply_failed_") if capped else "collection_failed"
         try:
             async with asyncio.timeout(70):
-                reply = self._cap_reply if original_error == "budget_cap" else self._failure_reply
+                reply = self._cap_reply if capped else self._failure_reply
                 await reply(lease)
         except Exception as exc:
             log.exception(
@@ -142,11 +143,13 @@ class Collector:
                 except LeaseLost:
                     log.info("collector.lease_lost", task_id=lease.id)
             return
-        delay = _cap_delay() if original_error == "budget_cap" else 3600
         async with self._sessions() as session:
             try:
                 await CollectionTaskRepository(session).release_after_reply(
-                    lease.id, lease.token, original_error, retry_seconds=delay
+                    lease.id,
+                    lease.token,
+                    original_error,
+                    retry_seconds=_retry_delay(original_error),
                 )
                 await session.commit()
             except LeaseLost:
@@ -177,10 +180,17 @@ class Collector:
         return result
 
 
-def _has_cap(exc: BaseException) -> bool:
-    return isinstance(exc, BrokerCapError) or (
-        isinstance(exc, BaseExceptionGroup) and any(_has_cap(child) for child in exc.exceptions)
-    )
+def _cap_code(exc: BaseException) -> str | None:
+    if isinstance(exc, BrokerCapError):
+        return ZERO_CAP_CODE if exc.zero_cap else CAP_CODE
+    if isinstance(exc, BaseExceptionGroup):
+        return next((code for child in exc.exceptions if (code := _cap_code(child))), None)
+    return None
+
+
+def _retry_delay(error_code: str) -> int:
+    """До 00:00 UTC ждёт только исчерпанный лимит: нулевой полночь не пополняет."""
+    return _cap_delay() if error_code == CAP_CODE else 3600
 
 
 def _scenario_unavailable(exc: BaseException) -> ScenarioUnavailable | None:
