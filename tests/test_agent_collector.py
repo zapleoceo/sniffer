@@ -439,6 +439,7 @@ async def test_only_a_spent_cap_waits_for_utc_midnight(
     delay = 3600 if zero else 40_000
     assert repo.fail.await_args.args[2] == ("zero_budget_cap" if zero else "budget_cap")
     assert repo.fail.await_args.kwargs["retry_seconds"] == delay
+    assert repo.fail.await_args.kwargs["counts_attempt"] is not zero
     assert _near(worker._capped_until, datetime.now(UTC) + timedelta(seconds=delay))
     cap_reply.assert_awaited_once_with(LEASE)
     failure_reply.assert_not_awaited()
@@ -461,6 +462,8 @@ async def test_reply_recovery_keeps_the_kind_of_cap(
     stored = repo.fail.await_args.args[2]
     assert stored == f"reply_failed_{code}"
     assert repo.fail.await_args.kwargs["retry_seconds"] == 300
+    # The attempt is given back once, when the reply is out, not on every reply retry.
+    assert repo.fail.await_args.kwargs["counts_attempt"] is True
     repo.claim_reply.return_value = CollectionLease(
         LEASE.id, LEASE.token, LEASE.scope, LEASE.attempts, LEASE.deadline_at, stored
     )
@@ -468,6 +471,7 @@ async def test_reply_recovery_keeps_the_kind_of_cap(
 
     assert repo.release_after_reply.await_args.args[2] == code
     assert repo.release_after_reply.await_args.kwargs["retry_seconds"] == delay
+    assert repo.release_after_reply.await_args.kwargs["counts_attempt"] is (code == "budget_cap")
     assert work.await_count == 1
 
 

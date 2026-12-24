@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import Any, Final
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -12,6 +14,8 @@ import pytest
 from sniffer.broker.client import BrokerCapError, BrokerClient, BrokerError, BrokerResult
 from sniffer.broker.primary import PrimaryStopped, _guard
 from sniffer.config import Settings
+from sniffer.domain.records import Listing
+from sniffer.worker.screening import Screening
 
 TERRA: Final = "codex-sub/gpt-6.1-terra"
 LITE = "gemini/gemini-3.5-flash-lite"
@@ -187,6 +191,41 @@ async def test_old_chain_tells_a_zero_cap_from_a_spent_one(
         await ask(client(fake, monkeypatch))
     assert len(fake.jobs) == 2
     assert caught.value.zero_cap is (mode == "zero_cap")
+
+
+async def test_a_refused_screening_pass_asks_the_broker_for_one_batch_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subscription is down, the cap is zero: one batch, not one request per listing."""
+    fake = Broker("error", "zero_cap")
+    cards = [
+        Listing(
+            id=n,
+            raw_message_id=None,
+            deal_type="sell",
+            category="motorbike",
+            city="nha_trang",
+            title=f"Lead {n}",
+            summary=f"Lead {n}",
+            tg_link=f"https://t.me/c/1/{n}",
+            posted_at=datetime(2026, 12, 24, tzinfo=UTC),
+        )
+        for n in range(1, 100)
+    ]
+
+    async def unscreened(limit: int) -> list[Listing]:
+        return cards[:limit]
+
+    apply = AsyncMock()
+    screening = Screening(
+        broker=client(fake, monkeypatch), unscreened=unscreened, apply=apply, clock=lambda: 0.0
+    )
+
+    assert await screening.tick() == 0
+    assert await screening.tick() == 0
+    # The subscription attempt and the ordinary chain, both for the same first batch.
+    assert len(fake.jobs) == 2
+    apply.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mode", ["cap", "zero_cap"])

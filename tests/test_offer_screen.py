@@ -236,6 +236,30 @@ async def test_the_daily_cap_stops_until_midnight(monkeypatch: Any) -> None:
     assert await screening.tick() == 1
 
 
+async def test_a_zero_cap_retries_every_ten_minutes_and_loses_no_card(monkeypatch: Any) -> None:
+    """Часы отказов подряд, затем ответ: по одному запросу на проход, карточки на месте."""
+    from sniffer.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "broker_primary_model", "")
+    catalog = Catalog([listing(n, "motorbike", f"Lead {n}") for n in range(1, SCREEN_BATCH + 6)])
+    passes = 24  # четыре часа
+    good = {"verdicts": [row(i) for i in range(1, SCREEN_BATCH + 1)]}
+    refusals = [BrokerCapError(zero_cap=True) for _ in range(passes)]
+    broker = Broker(*refusals, good, good)
+    now = [0.0]
+    screening = job(broker, catalog, now)
+
+    for done in range(1, passes + 1):
+        assert await screening.tick() == 0
+        assert await screening.tick() == 0, "пауза — модель не зовём"
+        assert len(broker.prompts) == done, "один запрос на проход, а не на карточку"
+        assert catalog.applied == {}
+        now[0] += 601
+
+    assert await screening.tick() == len(catalog.rows)
+    assert set(catalog.applied) == {r.id for r in catalog.rows}
+
+
 async def test_with_a_subscription_first_the_cap_pauses_ten_minutes(monkeypatch: Any) -> None:
     """Лимит считает платный путь: с подпиской первой следующая пачка снова пойдёт подпиской."""
     from sniffer.config import get_settings

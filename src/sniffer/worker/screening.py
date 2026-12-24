@@ -13,8 +13,8 @@
 
 Отказ брокера — не авария. Дневной лимит проекта останавливает задачу до
 полуночи UTC (ретрай бюджета не создаёт), а при подписке первой — на десять
-минут: лимит считает платный путь, подписку он не останавливает. Иная ошибка —
-на десять минут.
+минут: лимит считает платный путь, подписку он не останавливает. Нулевой лимит
+и иная ошибка — тоже на десять минут: полночь нулевой лимит не пополняет.
 Карточка без вердикта остаётся в каталоге как была: проверка улучшает
 каталог, а не условие его работы.
 """
@@ -166,8 +166,10 @@ class Screening:
         return self._broker
 
     @staticmethod
-    def _cap_pause() -> float:
+    def _cap_pause(*, zero_cap: bool) -> float:
         """Пауза после дневного лимита: до полуночи, только если подписки первой нет.
+
+        Нулевой лимит полночь не меняет: ждём, пока снова ответят бесплатные модели.
 
         Лимит проекта считает платный путь, а не подписку. С подпиской первой отказ
         по лимиту значит лишь, что одна пачка ушла в платный путь (медленный ответ,
@@ -175,7 +177,7 @@ class Screening:
         попытка Terra в 08:20 UTC остановила проверку до полуночи, хотя подписка
         отвечала, и слежение шло без вердикта.
         """
-        if get_settings().broker_primary_model:
+        if zero_cap or get_settings().broker_primary_model:
             return RETRY_AFTER_S
         return _seconds_to_utc_midnight()
 
@@ -193,8 +195,8 @@ class Screening:
                 verdicts = await screen_offers(
                     [f"{row.title}\n{row.summary}" for row in batch], broker
                 )
-            except BrokerCapError:
-                self._paused_until = self._clock() + self._cap_pause()
+            except BrokerCapError as exc:
+                self._paused_until = self._clock() + self._cap_pause(zero_cap=exc.zero_cap)
                 log.warning("screening.cap_reached")
                 break
             except (BrokerError, TimeoutError, OSError) as exc:

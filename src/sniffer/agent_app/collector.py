@@ -116,7 +116,11 @@ class Collector:
         async with self._sessions() as session:
             try:
                 await CollectionTaskRepository(session).fail(
-                    lease.id, lease.token, error_code, retry_seconds=delay
+                    lease.id,
+                    lease.token,
+                    error_code,
+                    retry_seconds=delay,
+                    counts_attempt=error_code != ZERO_CAP_CODE,
                 )
                 await session.commit()
             except LeaseLost:
@@ -150,6 +154,7 @@ class Collector:
                     lease.token,
                     original_error,
                     retry_seconds=_retry_delay(original_error),
+                    counts_attempt=original_error != ZERO_CAP_CODE,
                 )
                 await session.commit()
             except LeaseLost:
