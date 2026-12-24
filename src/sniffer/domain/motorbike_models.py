@@ -97,6 +97,7 @@ BODY_SCOOTER = "tay_ga"  # вариатор, «скутер» в русском 
 BODY_UNDERBONE = "xe_so"  # лапка без ручного сцепления
 BODY_MANUAL = "con_tay"  # ручное сцепление
 BODY_ELECTRIC = "xe_dien"  # электро
+BODY_TYPES = (BODY_SCOOTER, BODY_UNDERBONE, BODY_MANUAL, BODY_ELECTRIC)
 
 # Коробка следует из кузова, а не пишется у каждой модели своей колонкой:
 # знание одно («у скутера вариатор»), и две колонки однажды разъехались бы —
@@ -268,6 +269,65 @@ MOTORBIKE_MODELS: tuple[MotorbikeModel, ...] = (
 
 # Коды моделей справочника: значения фильтра `model` публичного каталога и жёсткого слежения.
 MODEL_SLUGS: frozenset[str] = frozenset(model.slug for model in MOTORBIKE_MODELS)
+
+# Имена, по которым строгий фильтр кузова узнаёт тип, но которые НЕ участвуют в
+# разборе запросов и объявлений: строка в `MOTORBIKE_MODELS` изменила бы паспорта
+# и выдачу всем клиентам, а здесь знание нужно одному фильтру. Имена взяты из
+# объявлений Нячанга о продаже (110-350 см³, срез 25.12.2026) плюс несколько
+# частых мотоциклов; тип — справочное знание.
+# Полного ряда нет намеренно: незнакомое имя для фильтра — «неизвестно», то есть отказ.
+# Синтаксис общий для Python и Postgres (`\b` переводит `listing_filters`), текст
+# приходит в нижнем регистре, «_» и «-» заменены пробелом.
+FILTER_NAMES: dict[str, tuple[str, ...]] = {
+    BODY_SCOOTER: (
+        r"\bhayate?",
+        r"\bimpulse\b",  # Suzuki Impulse 125 — скутер, не мотоцикл
+        r"\bshark\b",
+        r"\bat+il+a",
+        r"\belizabeth\b",
+        r"\bexcel+\b",
+        r"\bjoyride\b",
+        r"\bn(?:uov[oa]|ouva|ova)\b",
+        r"\b(?:nozza|luvias|acruzo|grande|latte|freego|lexi|mio|nmax)\b",
+        r"\b(?:psx|dylan|taranis|spacy|sh ?mode|sh ?(?:125|150|160|300|350)i?)\b",
+        r"\b(?:liberty|medley|burgman|avenis)\b",
+    ),
+    BODY_UNDERBONE: (r"\b(?:dream|future|cub)\b", r"\bjupiter\b"),
+    BODY_MANUAL: (
+        r"\br15 ?v\d",
+        r"\bgsx ?[rs](?= ?\d|\b)",
+        r"\bfzs?(?= ?\d|\b)",
+        r"\b(?:tfx|xsr|tw ?200|yb ?125)\b",
+        r"\b(?:bandit|axelo|marauder|djebel|satria)\b",
+        r"\bg[nzd] ?1[125][05]",
+        r"\bcbf(?= ?\d|\b)",
+        r"\bfortuner?\b",
+        r"\b(?:vtr ?\d|nighthawk|msx)",
+        r"\bhonda win\b|\bwin ?1\d\d\b",
+        r"\bdaelim vs ?\d|\bvs ?125\b",
+        r"\bsym (?:wolf|husky)\b|\bmotowolf\b",
+        r"\b(?:gpx|benelli|royal enfield)\b",
+        r"\bsuzuki en\b",
+        r"\b(?:klx|xtz|ybr|versys|vulcan)(?= ?\d|\b)",
+    ),
+}
+
+
+def body_name_pattern(body: str) -> str | None:
+    """Имена моделей этого кузова одним выражением: таблица плюс `FILTER_NAMES`.
+
+    Написание допускает прижатый объём или год («nvx155», «airblade2009»): так модель
+    записывает извлекатель, а разбор текста ищет целое слово.
+    """
+    parts = [
+        entry.pattern
+        or r"\b(?:" + "|".join(name.replace(" ", " ?") for name in entry.spellings) + r")(?=\d|\b)"
+        for entry in MOTORBIKE_MODELS
+        if entry.body == body
+    ]
+    parts.extend(FILTER_NAMES.get(body, ()))
+    return "|".join(f"(?:{part})" for part in parts) or None
+
 
 # Модельный ряд по категориям — таблица, а не проверка «а мотобайк ли это».
 # Нужна потому, что имя модели вне своей категории означает другое: «квартира

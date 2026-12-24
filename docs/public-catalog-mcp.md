@@ -36,7 +36,7 @@ https://lbot.zapleo.com/mcp/catalog
 | `city`, `district` или `districts` (до 12) | Место по `catalog_guide`; `districts` требует `city` |
 | `category`, `deal_type`, `source` | Категория, сделка (`sell`, `rent_out`, `wanted`), `telegram` или `chotot` |
 | `min_price_vnd`, `max_price_vnd`, `price_period` | Цена только в VND, без пересчёта; за что цена: `once`, `day`, `week`, `month` |
-| `motorbike_body_types` | Список: `con_tay` (ручное сцепление), `xe_so` (полуавтомат), `tay_ga` (скутер), `xe_dien` (электро); неизвестное не проходит. |
+| `motorbike_body_types` | Список: `con_tay` (ручное сцепление), `xe_so` (полуавтомат), `tay_ga` (скутер), `xe_dien` (электро). Подтверждает кузов или модель, не одна коробка передач; неизвестное и противоречивое не проходит. |
 | `motorbike_body_model_exceptions` | До 12 известных моделей, допускаемых сверх выбранных типов кузова; прочие фильтры остаются в силе. Требует `motorbike_body_types`. |
 | `model`, `min_engine_cc`, `max_engine_cc`, `min_year`, `max_year` | Модель, объём двигателя, год выпуска |
 | `min_area_m2`, `max_area_m2`, `min_rooms`, `max_rooms` | Площадь и число комнат |

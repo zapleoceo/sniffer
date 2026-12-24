@@ -56,9 +56,31 @@ CASES: list[tuple[str, dict[str, Any], bool]] = [
 ]
 
 
+MANUAL = "con_tay"
+GEAR = {"transmission": "manual"}
 BODY_CASES: list[tuple[str, dict[str, Any], bool]] = [
     ("manual body", {"attributes": {"body_type": "con_tay"}}, True),
-    ("manual gearbox", {"attributes": {"transmission": "manual"}}, True),
+    # The gearbox is read from prose ("serviced by a mechanic"), so alone it proves nothing.
+    ("manual gearbox only", {"attributes": {"transmission": "manual"}}, False),
+    ("manual gearbox and named", {"title": "Honda Winner X", "attributes": GEAR}, True),
+    ("naked in title", {"title": "Suzuki GN125"}, True),
+    ("cruiser", {"attributes": {"brand": "honda", "model": "rebel"}}, True),
+    ("sport, free-form model", {"attributes": {"model": "r15v2"}}, True),
+    ("classic, free-form model", {"attributes": {"model": "gz125hs"}}, True),
+    ("enduro", {"attributes": {"model": "djebel"}}, True),
+    ("Hayate called manual", {"attributes": GEAR | {"model": "hayate"}}, False),
+    ("Impulse called manual", {"title": "Suzuki Impulse 125", "attributes": GEAR}, False),
+    ("glued NVX called manual", {"attributes": GEAR | {"model": "nvx155"}}, False),
+    ("NVX sold as manual body", {"title": "NVX 155", "attributes": {"body_type": MANUAL}}, False),
+    ("maxi scooter", {"cc": 350, "title": "Honda ADV 350"}, False),
+    ("350 cc SH", {"cc": 350, "title": "Honda SH 350i", "attributes": GEAR}, False),
+    ("Vespa", {"cc": 300, "attributes": {"model": "vespa"}}, False),
+    ("two kinds in title", {"title": "Exciter 150 / Air Blade 125"}, False),
+    ("just a bike", {"title": "Bán xe, motorbike, bike"}, False),
+    ("Dream", {"title": "Honda Dream"}, False),
+    ("Exciter", {"attributes": {"model": "exciter"}}, True),
+    ("PG-1 stored as pg-1", {"cc": 125, "attributes": {"model": "pg-1"}}, True),
+    ("PG-1 called scooter", {"attributes": {"model": "pg_1", "body_type": "tay_ga"}}, False),
     ("known naked", {"attributes": {"model": "fz"}}, True),
     ("PG-1", {"cc": 114, "attributes": {"model": "pg_1"}}, True),
     ("PG-1 over price", {"cc": 114, "price": 30_000_001, "attributes": {"model": "pg_1"}}, False),
@@ -187,6 +209,7 @@ def _bike(number: int, *, moment: datetime | None = None, **facts: Any) -> model
         "deal_type": "sell",
         "category": "motorbike",
         "city": CITY,
+        "title": f"Bike {number}",
         "attributes": {},
     } | facts
     attributes = dict(fields["attributes"])
@@ -199,7 +222,7 @@ def _bike(number: int, *, moment: datetime | None = None, **facts: Any) -> model
         deal_type=fields["deal_type"],
         category=fields["category"],
         city=fields["city"],
-        title=f"Bike {number}",
+        title=fields["title"],
         summary="Synthetic test",
         price_amount=None if fields["price"] is None else Decimal(fields["price"]),
         price_currency=fields["currency"],
