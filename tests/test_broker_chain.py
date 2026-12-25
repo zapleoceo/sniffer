@@ -22,7 +22,8 @@ from sniffer.broker.jobs import cap_reason
 from sniffer.config import Settings
 from sniffer.domain.passport import Category, Passport
 from sniffer.domain.records import Listing
-from sniffer.search.intake import intake_schema
+from sniffer.search.intake import QueryIntake, intake_schema
+from sniffer.search.planner import REPLY_WAIT_S, SearchPlanner
 from sniffer.search.prompt import plan_schema
 from sniffer.sources.base import RawItem
 from sniffer.verifier.guard import guard_schema, screen
@@ -59,7 +60,8 @@ class ChainBroker:
         self.lost_polls = 0
         self.finishes_on_cancel = False
         self.pending = False
-        self.wait_s: float | None = None
+        self.answers_at = 0.0
+        self.now = 0.0
         self.polled, self.cancelled = asyncio.Event(), asyncio.Event()
 
     @property
@@ -80,8 +82,15 @@ class ChainBroker:
                 self.lost_submits -= 1
                 raise httpx.ReadTimeout("the reply is lost", request=request)
             job_id = list(self.jobs).index(key) + 1
-            body = {"job_id": job_id, "wait_s": self.wait_s}
-            return httpx.Response(200 if replay else 202, json=body)
+            body: dict[str, Any] = {
+                "job_id": job_id,
+                "status": "pending",
+                "poll_url": f"/v1/jobs/{job_id}",
+                "poll_after_s": 2,
+            }
+            if replay:  # the job's current poll body: the broker gives no `wait_s` here
+                return httpx.Response(200, json=body, headers={"Idempotent-Replay": "true"})
+            return httpx.Response(202, json={**body, "wait_s": 300})
         if self.lost_polls:
             self.lost_polls -= 1
             if self.lost_polls % 2:
@@ -89,7 +98,8 @@ class ChainBroker:
             raise httpx.ConnectError("broker restarts", request=request)
         if self.cancelled.is_set() and not self.finishes_on_cancel:
             return httpx.Response(200, json={"status": "cancelled"})
-        if self.pending and not self.cancelled.is_set():
+        waiting = self.pending or self.now < self.answers_at
+        if waiting and not self.cancelled.is_set():
             self.polled.set()
             return httpx.Response(200, json={"status": "pending", "poll_after_s": 1})
         return self._answer()
@@ -122,9 +132,9 @@ def instant_poll(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def client(
-    fake: ChainBroker, monkeypatch: pytest.MonkeyPatch, *, timeout_s: int = 120, **options: Any
+    fake: ChainBroker, monkeypatch: pytest.MonkeyPatch, **options: Any
 ) -> tuple[BrokerClient, list[BrokerResult]]:
-    settings = Settings(_env_file=None, broker_timeout_s=timeout_s)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
     monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
     accounted: list[BrokerResult] = []
 
@@ -295,22 +305,52 @@ async def test_an_invalid_answer_is_not_bought_again(monkeypatch: pytest.MonkeyP
     assert len(fake.submits) == 1 and len(accounted) == 1
 
 
-async def test_the_chain_gets_the_time_it_asks_for(monkeypatch: pytest.MonkeyPatch) -> None:
+def run_clock(fake: ChainBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pauses of the client move the time of the fake broker and of the client's deadline."""
+    pause = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        fake.now += delay
+        await pause(0)
+
+    monkeypatch.setattr("sniffer.broker.client.asyncio.sleep", sleep)
+    monkeypatch.setattr("sniffer.broker.client.time.monotonic", lambda: fake.now)
+
+
+@pytest.mark.parametrize("lost_submits", [0, 1])
+async def test_the_last_model_of_the_chain_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch, lost_submits: int
+) -> None:
+    """Also after a lost submit reply, when the broker does not repeat `wait_s`."""
     fake = ChainBroker()
-    fake.wait_s = 300
+    fake.lost_submits, fake.answers_at = lost_submits, 130
     broker, _ = client(fake, monkeypatch)
-    waits: list[float] = []
-    poll = broker._poll
+    run_clock(fake, monkeypatch)
+    assert await ask(broker) == {"a": "ok"}
+    assert len(fake.jobs) == 1 and not fake.cancelled.is_set()
 
-    async def recorded(job_id: int, timeout_s: float) -> BrokerResult | None:
-        waits.append(timeout_s)
-        return await poll(job_id, timeout_s)
 
-    monkeypatch.setattr(broker, "_poll", recorded)
-    await ask(broker)
-    fake.wait_s = None
-    await ask(broker)
-    assert waits == [300, 120]
+@pytest.mark.parametrize("step", ["intake", "planner"])
+async def test_a_hung_model_does_not_hold_the_reply_to_the_user(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    fake = ChainBroker()
+    fake.pending = True
+    broker, _ = client(fake, monkeypatch)
+    monkeypatch.setattr(f"sniffer.search.{step}.REPLY_WAIT_S", 0.05)
+    async with asyncio.timeout(5):
+        if step == "intake":
+            assert (await QueryIntake(broker).parse("нужен байк")).category is Category.MOTORBIKE
+        else:
+            plan = await SearchPlanner(broker).plan(
+                Passport(category=Category.MOTORBIKE, city="nha_trang"), ["chotot"]
+            )
+            assert plan.is_fallback and plan.tasks
+    assert fake.cancelled.is_set() and len(fake.submits) == 1
+
+
+def test_the_user_waits_no_longer_than_before_the_chain() -> None:
+    assert REPLY_WAIT_S <= 30
 
 
 @pytest.mark.parametrize("finishes", [True, False])
@@ -319,7 +359,8 @@ async def test_an_overdue_job_is_cancelled_and_a_late_answer_is_used(
 ) -> None:
     fake = ChainBroker()
     fake.pending, fake.finishes_on_cancel = True, finishes
-    broker, accounted = client(fake, monkeypatch, timeout_s=0)
+    monkeypatch.setattr("sniffer.broker.client.CHAIN_WAIT_S", 0)
+    broker, accounted = client(fake, monkeypatch)
     if finishes:
         assert await ask(broker) == {"a": "ok"}
     else:

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from enum import StrEnum
 from typing import Any
@@ -39,7 +40,7 @@ from sniffer.search.intake_rules import (
     with_model_facts,
 )
 from sniffer.search.market_terms import ALL_CITY_NAMES
-from sniffer.search.planner import StructuredCaller
+from sniffer.search.planner import REPLY_WAIT_S, StructuredCaller
 from sniffer.search.refinements import negates_budget_floor_removal
 
 log = structlog.get_logger(__name__)
@@ -174,13 +175,14 @@ class QueryIntake:
             if current is not None
             else ""
         )
-        return await broker.structured(
-            f"Запрос клиента: {text}{context}",
-            schema=intake_schema(),
-            schema_name="query_passport",
-            system=SYSTEM_PROMPT,
-            max_tokens=INTAKE_MAX_TOKENS,
-        )
+        async with asyncio.timeout(REPLY_WAIT_S):
+            return await broker.structured(
+                f"Запрос клиента: {text}{context}",
+                schema=intake_schema(),
+                schema_name="query_passport",
+                system=SYSTEM_PROMPT,
+                max_tokens=INTAKE_MAX_TOKENS,
+            )
 
 
 def intake_schema() -> dict[str, Any]:

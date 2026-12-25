@@ -47,7 +47,7 @@ class CatalogToolJob:
                 raise CatalogJobError("catalog tools differ from allowlist")
             if self._job_id is None:
                 agent = await prompt_source()
-                job_id, _ = await submit(
+                job_id = await submit(
                     self._client,
                     self._base_url,
                     self._key,

@@ -90,7 +90,7 @@ class Settings(BaseSettings):
     # AIbroker
     broker_url: str = "https://aib.zapleo.com"
     broker_project_key: str = ""
-    # Сколько ждать ответа самое меньшее: цепочка моделей может объявить больше (`wait_s`).
+    # Срок хода каталога и расшифровки голоса; у остальных заданий свой (`broker/jobs.py`).
     broker_timeout_s: int = 120
     broker_cancel_timeout_s: float = Field(default=5, ge=1, le=30)
 

@@ -63,10 +63,9 @@ class HangingBroker:
 def _screening(
     fake: HangingBroker, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Screening, list[int], Callable[[int], Awaitable[list[Listing]]]]:
-    settings = Settings(
-        _env_file=None,  # type: ignore[call-arg]
-        broker_timeout_s=1 if fake.hangs_on == "timeout_cancel" else 30,
-    )
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    if fake.hangs_on == "timeout_cancel":
+        monkeypatch.setattr("sniffer.broker.client.CHAIN_WAIT_S", 1)
     monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
     card = Listing(
         id=1,

@@ -24,6 +24,7 @@ from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
 from sniffer.broker.jobs import (
     CAP_ERROR,
+    CHAIN_WAIT_S,
     JobStopped,
     SubmitError,
     cancel_job,
@@ -237,8 +238,8 @@ class BrokerClient:
         submitted = asyncio.ensure_future(submit(self._client, self._base_url, self._key, payload))
         try:
             # Shielded: a caller that goes away mid-submit still needs the id to withdraw the job.
-            job_id, wait_s = await asyncio.shield(submitted)
-            result = await self._poll(job_id, max(self._timeout_s, wait_s))
+            job_id = await asyncio.shield(submitted)
+            result = await self._poll(job_id, CHAIN_WAIT_S)
         except SubmitError as exc:
             raise _refused(str(exc)) from None
         except asyncio.CancelledError:

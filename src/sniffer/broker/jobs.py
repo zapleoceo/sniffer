@@ -20,6 +20,10 @@ log = structlog.get_logger(__name__)
 QUEUE = "agent.sniffer"
 SUBMIT_TRIES = 3
 SUBMIT_PAUSE_S = 1.0
+# Сколько ждать задание, когда у вызывающего нет своего срока: один проход цепочки с полным
+# временем каждого шага. Срок наш, а не из ответа: на повтор с тем же ключом Брокер отдаёт
+# состояние задания, без `wait_s`.
+CHAIN_WAIT_S = 300.0
 
 # Брокер начинает этим текстом отказ, когда платный путь проекту закрыт.
 CAP_ERROR = "daily budget cap reached"
@@ -66,8 +70,8 @@ def _guard(response: httpx.Response) -> None:
 
 async def submit(
     client: httpx.AsyncClient, base_url: str, key: str, payload: dict[str, Any]
-) -> tuple[int, float]:
-    """The only place that creates a model job: (job id, how long the chain may run, s).
+) -> int:
+    """The only place that creates a model job. Returns its id.
 
     A lost reply is asked for again under the same Idempotency-Key: the broker then
     returns the job it already has instead of starting a second one.
@@ -94,13 +98,12 @@ async def submit(
                 continue
             raise SubmitError(failure)
         try:
-            body = response.json()
-            job_id, wait_s = body["job_id"], float(body.get("wait_s") or 0)
-        except (ValueError, TypeError, KeyError, AttributeError):
+            job_id = response.json()["job_id"]
+        except (ValueError, TypeError, KeyError):
             raise SubmitError("submit reply is malformed") from None
         if type(job_id) is not int or job_id <= 0:
             raise SubmitError("submit reply has no job id")
-        return job_id, wait_s
+        return job_id
     raise SubmitError(failure)
 
 
@@ -108,7 +111,7 @@ async def withdraw(
     client: httpx.AsyncClient,
     base_url: str,
     headers: dict[str, str],
-    submitted: asyncio.Future[tuple[int, float]],
+    submitted: asyncio.Future[int],
     timeout_s: float,
 ) -> None:
     """Cancel the job of a caller that is itself cancelled (shutdown, its own deadline).
@@ -120,7 +123,7 @@ async def withdraw(
     job_id: int | None = None
     try:
         async with asyncio.timeout(timeout_s):
-            job_id, _ = await submitted
+            job_id = await submitted
             response = await client.post(f"{base_url}/v1/jobs/{job_id}/cancel", headers=headers)
             response.raise_for_status()
     except Exception as exc:
