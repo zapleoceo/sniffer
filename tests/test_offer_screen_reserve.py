@@ -15,8 +15,7 @@ from sniffer.domain.records import Listing
 from sniffer.verifier.offer_screen import SCREEN_BATCH
 from sniffer.worker.screening import Screening
 
-PRIMARY = "codex-sub/gpt-6.1-sol"
-RESERVE = "gemini/gemini-3.5-flash-lite"
+RESERVE = "gemini/gemini-3.1-flash-lite"
 CAP = "daily budget cap reached — retry after 00:00 UTC"
 # Самый длинный вердикт запасной модели на одну карточку, замер по журналу 24.12.2026.
 LONGEST_VERDICT_TOKENS = 268
@@ -39,7 +38,7 @@ def _verdicts(count: int) -> str:
 
 
 class Broker:
-    """Подписка исчерпана; запасная модель отвечает, отказывает или пишет негодное."""
+    """Подписки исчерпаны; последняя в цепочке модель отвечает, отказывает или пишет негодное."""
 
     def __init__(self, reserve: str) -> None:
         self.reserve = reserve
@@ -50,8 +49,6 @@ class Broker:
             self.jobs.append(json.loads(request.content))
             return httpx.Response(202, json={"job_id": len(self.jobs)})
         job = self.jobs[int(request.url.path.rsplit("/", 1)[1]) - 1]
-        if job.get("model") == PRIMARY:
-            return self._error("subscription limit reached")
         if self.reserve == "refused":
             return self._error(CAP)
         text = _verdicts(SCREEN_BATCH)
@@ -89,9 +86,8 @@ def instant_poll(monkeypatch: pytest.MonkeyPatch) -> None:
 def _screening(
     fake: Broker, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Screening, dict[int, dict[str, Any]]]:
-    settings = Settings(_env_file=None, broker_primary_model=PRIMARY)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
     monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
-    monkeypatch.setattr("sniffer.worker.screening.get_settings", lambda: settings)
     cards = [
         Listing(
             id=n,
@@ -127,7 +123,7 @@ async def test_the_free_reserve_reads_a_full_batch_when_the_subscription_is_out(
 
     assert await screening.tick() == SCREEN_BATCH
 
-    assert [job["model"] for job in fake.jobs] == [PRIMARY, RESERVE]
+    assert len(fake.jobs) == 1
     assert len(applied) == SCREEN_BATCH
     assert all(fields["keep"] for fields in applied.values())
 
@@ -140,7 +136,7 @@ async def test_when_everyone_refuses_the_cards_wait(monkeypatch: pytest.MonkeyPa
     assert await screening.tick() == 0, "пауза — модель не зовём"
 
     assert applied == {}
-    assert [job["model"] for job in fake.jobs] == [PRIMARY, RESERVE]
+    assert len(fake.jobs) == 1
 
 
 @pytest.mark.parametrize("reserve", ["cut", "wrong_shape"])
@@ -153,5 +149,4 @@ async def test_a_bad_reserve_answer_never_becomes_a_verdict(
     assert await screening.tick() == 0
 
     assert applied == {}
-    # Прежний единственный повтор по цепочке брокера; подписку заново не зовут.
-    assert [job.get("model") for job in fake.jobs] == [PRIMARY, RESERVE, None]
+    assert len(fake.jobs) == 1

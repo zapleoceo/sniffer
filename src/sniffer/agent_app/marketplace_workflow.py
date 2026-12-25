@@ -6,10 +6,13 @@ marketplace interpretation of collected originals and catalog publication.
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 import structlog
 
 from sniffer.agent_app.collector_gateway import CollectorGateway
-from sniffer.agent_app.extraction import extract
+from sniffer.agent_app.extraction import Original, extract
 from sniffer.agent_app.mcp_server import connect
 from sniffer.broker.client import BrokerCapError, BrokerClient
 from sniffer.broker.usage import current_prompt, default_usage_sink
@@ -18,6 +21,19 @@ from sniffer.db.repositories.catalog_observations import CatalogObservationRepos
 from sniffer.db.repositories.collection_tasks import CollectionLease
 
 log = structlog.get_logger(__name__)
+
+
+# Меньше срока аренды (180 с): тогда молчание всех моделей видно как отказ брокера и не
+# тратит попытку задачи, а не как сорванный срок.
+EXTRACT_WAIT_S = 120.0
+
+
+async def _extract(original: Original, broker: BrokerClient) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout(EXTRACT_WAIT_S):
+            return await extract(original, broker)
+    except TimeoutError:
+        raise BrokerCapError("no model answered in time", zero_cap=True) from None
 
 
 async def process(lease: CollectionLease) -> dict[str, int]:
@@ -36,7 +52,7 @@ async def process(lease: CollectionLease) -> dict[str, int]:
                 raise ValueError("incomplete_collection")
             for index, original in enumerate(gateway.originals):
                 try:
-                    extracted = await extract(original, broker)
+                    extracted = await _extract(original, broker)
                 except BrokerCapError as exc:
                     # The next run reads every original again: the lease runner must
                     # know that this one already spent model calls.

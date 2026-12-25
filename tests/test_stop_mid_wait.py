@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import subprocess
 import sys
 import textwrap
@@ -25,7 +24,6 @@ from sniffer.runtime.service import until_stopped
 from sniffer.worker import __main__ as worker_main
 from sniffer.worker.screening import Screening
 
-PRIMARY = "codex-sub/gpt-6.1-sol"
 # Docker даёт десять секунд; без сети и диска остановка обязана быть почти мгновенной.
 STOP_LIMIT_S = 2.0
 
@@ -36,7 +34,7 @@ class HangingBroker:
     def __init__(self, hangs_on: str) -> None:
         self.hangs_on = hangs_on
         self.waiting = asyncio.Event()
-        self.models: list[str | None] = []
+        self.jobs = 0
         self.cancelled: list[int] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -48,8 +46,8 @@ class HangingBroker:
             self.cancelled.append(int(path.split("/")[-2]))
             return httpx.Response(200, json={"state": "cancel_requested"})
         if request.method == "POST":
-            self.models.append(json.loads(request.content).get("model"))
-            job = len(self.models)
+            self.jobs += 1
+            job = self.jobs
             if self.hangs_on == "submit":
                 self.waiting.set()
                 await asyncio.sleep(0.05)
@@ -57,8 +55,6 @@ class HangingBroker:
         job = int(path.rsplit("/", 1)[1])
         if job in self.cancelled:
             return httpx.Response(200, json={"status": "cancelled"})
-        if self.hangs_on == "fallback" and self.models[job - 1] == PRIMARY:
-            return httpx.Response(200, json={"status": "error", "error": "limit reached"})
         if self.hangs_on != "timeout_cancel":
             self.waiting.set()
         return httpx.Response(200, json={"status": "pending", "poll_after_s": 2})
@@ -69,8 +65,7 @@ def _screening(
 ) -> tuple[Screening, list[int], Callable[[int], Awaitable[list[Listing]]]]:
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
-        broker_primary_model=PRIMARY,
-        broker_primary_timeout_s=1 if fake.hangs_on == "timeout_cancel" else 30,
+        broker_timeout_s=1 if fake.hangs_on == "timeout_cancel" else 30,
     )
     monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
     card = Listing(
@@ -101,7 +96,7 @@ async def _nothing() -> int:
     return 0
 
 
-@pytest.mark.parametrize("hangs_on", ["primary", "fallback", "submit", "timeout_cancel"])
+@pytest.mark.parametrize("hangs_on", ["poll", "submit", "timeout_cancel"])
 async def test_the_worker_stops_mid_wait_and_leaves_no_job_behind(
     monkeypatch: pytest.MonkeyPatch, hangs_on: str
 ) -> None:
@@ -130,9 +125,8 @@ async def test_the_worker_stops_mid_wait_and_leaves_no_job_behind(
     await asyncio.wait_for(running, timeout=STOP_LIMIT_S)
 
     assert time.monotonic() - asked < STOP_LIMIT_S
-    last = len(fake.models)
-    assert fake.cancelled == [last], "снято ровно то задание, которое ждали"
-    assert last == (2 if hangs_on == "fallback" else 1), "после остановки ничего не запущено"
+    assert fake.cancelled == [1], "снято ровно то задание, которое ждали"
+    assert fake.jobs == 1, "после остановки ничего не запущено"
     assert applied == [] and len(await unscreened(1)) == 1, "карточка осталась в очереди"
 
 
@@ -196,7 +190,7 @@ async def test_a_finished_or_failed_pass_is_not_changed_by_the_wrapper() -> None
 async def test_an_unconfirmed_withdrawal_is_logged_and_does_not_hold_the_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = HangingBroker("primary")
+    fake = HangingBroker("poll")
     screening, _applied, _unscreened = _screening(fake, monkeypatch)
 
     async def refuses(request: httpx.Request) -> httpx.Response:

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from uuid import uuid4
 
 import httpx
 import structlog
 
-from sniffer.broker.agent import PromptSource, agent_headers
+from sniffer.broker.agent import PromptSource
+from sniffer.broker.jobs import SubmitError, cancel_job, submit
 from sniffer.broker.output import valid_tool_call_id
-from sniffer.broker.primary import cancel_job
 
 log = structlog.get_logger(__name__)
 _TOOLS = {"catalog_search", "catalog_coverage"}
@@ -29,6 +28,7 @@ class CatalogToolJob:
         self._client = client
         self._url = f"{base_url}/v1/jobs"
         self._base_url = base_url
+        self._key = key
         self._headers = {"X-Project-Key": key}
         self._cancel_timeout_s = cancel_timeout_s
         self._job_id: int | None = None
@@ -47,34 +47,27 @@ class CatalogToolJob:
                 raise CatalogJobError("catalog tools differ from allowlist")
             if self._job_id is None:
                 agent = await prompt_source()
-                response = await self._client.post(
-                    self._url,
-                    params={"queue": "agent.sniffer"},
-                    headers={
-                        **self._headers,
-                        **agent_headers(agent.labels()),
-                        "Idempotency-Key": str(uuid4()),
-                    },
-                    json={
+                job_id, _ = await submit(
+                    self._client,
+                    self._base_url,
+                    self._key,
+                    {
                         "messages": agent.messages(messages, "catalog search"),
                         "labels": agent.labels(),
                         "tools": tools,
                         "tool_choice": "auto",
+                        # The broker hands these two tools to a subscription only with this tier.
                         "key_tier": "free",
                         "max_tokens": max_tokens,
                         "temperature": temperature,
                     },
                 )
-                response.raise_for_status()
-                job_id = response.json()["job_id"]
-                if response.status_code != 202 or type(job_id) is not int or job_id <= 0:
-                    raise CatalogJobError("invalid catalog job admission")
                 self._job_id = job_id
             else:
                 job_id = self._job_id
                 await self._continue(job_id, messages)
             return await self._poll(job_id), job_id
-        except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
+        except (SubmitError, httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
             # A timed-out submit may already have reached the broker. The caller
             # can use its deterministic catalog result without issuing another job.
             raise CatalogJobError("catalog broker request failed") from None
