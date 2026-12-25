@@ -221,26 +221,8 @@ async def test_a_broker_failure_pauses_and_keeps_the_cards() -> None:
     assert await screening.tick() == 1
 
 
-async def test_the_daily_cap_stops_until_midnight(monkeypatch: Any) -> None:
-    from sniffer.config import get_settings
-
-    monkeypatch.setattr(get_settings(), "broker_primary_model", "")
-    catalog = Catalog([listing(1, "motorbike", "Lead")])
-    now = [0.0]
-    screening = job(Broker(BrokerCapError("cap"), {"verdicts": [row(1)]}), catalog, now)
-
-    await screening.tick()
-    now[0] += 601
-    assert await screening.tick() == 0, "лимит до полуночи UTC, а не на десять минут"
-    now[0] += 86_400
-    assert await screening.tick() == 1
-
-
-async def test_a_zero_cap_retries_every_ten_minutes_and_loses_no_card(monkeypatch: Any) -> None:
+async def test_a_zero_cap_retries_every_ten_minutes_and_loses_no_card() -> None:
     """Часы отказов подряд, затем ответ: по одному запросу на проход, карточки на месте."""
-    from sniffer.config import get_settings
-
-    monkeypatch.setattr(get_settings(), "broker_primary_model", "")
     catalog = Catalog([listing(n, "motorbike", f"Lead {n}") for n in range(1, SCREEN_BATCH + 6)])
     passes = 24  # четыре часа
     good = {"verdicts": [row(i) for i in range(1, SCREEN_BATCH + 1)]}
@@ -260,11 +242,8 @@ async def test_a_zero_cap_retries_every_ten_minutes_and_loses_no_card(monkeypatc
     assert set(catalog.applied) == {r.id for r in catalog.rows}
 
 
-async def test_with_a_subscription_first_the_cap_pauses_ten_minutes(monkeypatch: Any) -> None:
-    """Лимит считает платный путь: с подпиской первой следующая пачка снова пойдёт подпиской."""
-    from sniffer.config import get_settings
-
-    monkeypatch.setattr(get_settings(), "broker_primary_model", "codex-sub/gpt-6.1-sol")
+async def test_a_spent_cap_pauses_ten_minutes() -> None:
+    """Лимит считает платный путь, а цепочка начинается с подписок."""
     catalog = Catalog([listing(1, "motorbike", "Lead")])
     now = [0.0]
     screening = job(Broker(BrokerCapError("cap"), {"verdicts": [row(1)]}), catalog, now)

@@ -28,7 +28,6 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 
@@ -154,12 +153,6 @@ async def _apply(listing_id: int, fields: dict[str, Any]) -> None:
         await session.commit()
 
 
-def _seconds_to_utc_midnight() -> float:
-    now = datetime.now(UTC)
-    midnight = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
-    return (midnight - now).total_seconds()
-
-
 class Screening:
     """Пачки непрочитанных карточек → вердикт модели → каталог."""
 
@@ -185,22 +178,6 @@ class Screening:
             self._broker = BrokerClient(usage=default_usage_sink, prompt_source=current_prompt)
         return self._broker
 
-    @staticmethod
-    def _cap_pause(*, zero_cap: bool) -> float:
-        """Пауза после дневного лимита: до полуночи, только если подписки первой нет.
-
-        Нулевой лимит полночь не меняет: ждём, пока снова ответят бесплатные модели.
-
-        Лимит проекта считает платный путь, а не подписку. С подпиской первой отказ
-        по лимиту значит лишь, что одна пачка ушла в платный путь (медленный ответ,
-        отмена); следующая снова пойдёт подпиской. 28.11.2026 одна отменённая
-        попытка Terra в 08:20 UTC остановила проверку до полуночи, хотя подписка
-        отвечала, и слежение шло без вердикта.
-        """
-        if zero_cap or get_settings().broker_primary_model:
-            return RETRY_AFTER_S
-        return _seconds_to_utc_midnight()
-
     async def tick(self) -> int:
         """Сколько карточек прочитано за проход."""
         broker = self._client()
@@ -215,8 +192,10 @@ class Screening:
                 verdicts = await screen_offers(
                     [f"{row.title}\n{row.summary}" for row in batch], broker
                 )
-            except BrokerCapError as exc:
-                self._paused_until = self._clock() + self._cap_pause(zero_cap=exc.zero_cap)
+            except BrokerCapError:
+                # Не до полуночи: лимит считает платный путь, а цепочка агента начинается с
+                # подписок и кончается бесплатной моделью.
+                self._paused_until = self._clock() + RETRY_AFTER_S
                 log.warning("screening.cap_reached")
                 break
             except (BrokerError, TimeoutError, OSError) as exc:

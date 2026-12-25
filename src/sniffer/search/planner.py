@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
@@ -26,6 +27,10 @@ from sniffer.search.prompt import SYSTEM_PROMPT, build_user_prompt, plan_schema
 log = structlog.get_logger(__name__)
 
 PLAN_MAX_TOKENS = 1200
+
+# Клиент ждёт ответа в чате: столько даётся всей цепочке моделей на один вопрос (разбор
+# запроса или план), дальше ответ по правилам. Зависшая модель держит дольше: её шаг 90 с.
+REPLY_WAIT_S = 30.0
 
 
 class StructuredCaller(Protocol):
@@ -87,10 +92,11 @@ class SearchPlanner:
             usage=default_usage_sink, prompt_source=current_prompt
         )
         self._broker = broker
-        return await broker.structured(
-            build_user_prompt(passport, sources),
-            schema=plan_schema(sources),
-            schema_name="search_plan",
-            system=SYSTEM_PROMPT,
-            max_tokens=PLAN_MAX_TOKENS,
-        )
+        async with asyncio.timeout(REPLY_WAIT_S):
+            return await broker.structured(
+                build_user_prompt(passport, sources),
+                schema=plan_schema(sources),
+                schema_name="search_plan",
+                system=SYSTEM_PROMPT,
+                max_tokens=PLAN_MAX_TOKENS,
+            )

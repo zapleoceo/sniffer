@@ -47,7 +47,7 @@ async def test_tool_only_reply_and_followup_preserve_native_wire_and_accounting(
     def handle(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             submitted.append(json.loads(request.content))
-            assert request.url.params["capability"] == "chat:sales"
+            assert request.url.params["queue"] == "agent.sniffer"
             return httpx.Response(202, json={"job_id": len(submitted)})
         return httpx.Response(
             200,

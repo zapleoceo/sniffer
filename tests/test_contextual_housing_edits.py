@@ -271,7 +271,7 @@ def test_room_minimum_removal_does_not_remove_price_floor(monkeypatch: pytest.Mo
     assert "rooms" not in after.passport.passport.attributes
 
 
-def test_mock_model_sees_context_and_can_request_explicit_floor_removal(
+async def test_mock_model_sees_context_and_can_request_explicit_floor_removal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -295,7 +295,7 @@ def test_mock_model_sees_context_and_can_request_explicit_floor_removal(
     broker = Broker()
     intake = QueryIntake(broker=broker)
     current = parse_query(BASE, default_city="")
-    _, remove = complete(intake.parse_edit("Сделай бюджет без минимальной цены", current))
+    _, remove = await intake.parse_edit("Сделай бюджет без минимальной цены", current)
     assert remove
     assert "Текущий поиск" in broker.prompts[0]
     assert "7000000" in broker.prompts[0]
@@ -303,7 +303,7 @@ def test_mock_model_sees_context_and_can_request_explicit_floor_removal(
     assert "budget_min_evidence" in intake_schema()["required"]
     assert "total_rooms_evidence" in intake_schema()["required"]
     broker.response["budget_min_evidence"] = "нижнюю границу не убери"
-    _, negated_remove = complete(intake.parse_edit("Нижнюю границу не убери", current))
+    _, negated_remove = await intake.parse_edit("Нижнюю границу не убери", current)
     assert not negated_remove
 
 

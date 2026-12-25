@@ -4,6 +4,9 @@
 забирается поллингом. Синхронный /v1/chat отдаёт 410 Gone — держать
 соединение нельзя, потому что цепочка фолбэков может идти дольше любого
 разумного read-timeout.
+
+Каждое задание идёт по цепочке моделей агента (`broker/jobs.py`, `QUEUE`): модель
+и запасные выбирает владелец в брокере, здесь модель не называется.
 """
 
 from __future__ import annotations
@@ -19,9 +22,17 @@ import structlog
 from sniffer.broker.agent import AgentPrompt, PromptSource, agent_headers
 from sniffer.broker.catalog_job import CatalogJobError, CatalogToolJob
 from sniffer.broker.contracts import UsageSink
+from sniffer.broker.jobs import (
+    CAP_ERROR,
+    CHAIN_WAIT_S,
+    JobStopped,
+    SubmitError,
+    cancel_job,
+    cap_reason,
+    submit,
+    withdraw,
+)
 from sniffer.broker.output import InvalidOutput, OutputReason, check_schema, parse_object
-from sniffer.broker.pins import pinned_model
-from sniffer.broker.primary import CAP_ERROR, PrimaryStopped, attempt, cap_reason, withdraw
 from sniffer.config import get_settings
 
 log = structlog.get_logger(__name__)
@@ -35,7 +46,8 @@ class BrokerCapError(BrokerError):
     """Брокер отказал по дневному лимиту проекта; сразу не ретраить.
 
     Исчерпанный лимит ждёт 00:00 UTC. `zero_cap` — лимит равен нулю: полночь
-    ничего не меняет, ждать надо, пока снова ответят бесплатные модели.
+    ничего не меняет, ждать надо, пока снова ответят бесплатные модели. Так же
+    помечен отказ, когда на задание не ответила ни одна модель цепочки.
     `after_answers` ставит тот, кто вёл серию запросов: до отказа модель уже отвечала.
     """
 
@@ -102,7 +114,7 @@ class BrokerClient:
         self._client = client or httpx.AsyncClient(timeout=30.0)
         self._catalog_job = (
             CatalogToolJob(
-                self._client, self._base_url, self._key, settings.broker_primary_cancel_timeout_s
+                self._client, self._base_url, self._key, settings.broker_cancel_timeout_s
             )
             if catalog_agent
             else None
@@ -132,7 +144,7 @@ class BrokerClient:
         try:
             if self._catalog_job is not None:
                 await self._catalog_job.cancel()
-        except PrimaryStopped as exc:
+        except JobStopped as exc:
             log.warning("broker.catalog_cancel_unconfirmed", reason=exc.reason)
         finally:
             await self._client.aclose()
@@ -147,20 +159,13 @@ class BrokerClient:
         tool_choice: str | dict[str, Any] | None = None,
         max_tokens: int = 1024,
         temperature: float = 0.7,
-        model: str | None = None,
     ) -> BrokerResult:
-        """`model` закрепляет «провайдер/модель»; без него — цепочка брокера.
-
-        Закрепление не гарантия: брокер идёт только по указанной модели и при
-        её отказе (квота, 400 на неизвестное имя, тайм-аут) возвращает ошибку,
-        а не цепочку. Поэтому бот не молчит: один повтор без закрепления.
-        """
+        """`capability` — метка для учёта расходов; полосу и модели задаёт цепочка."""
         if self._catalog_job is not None:
             if (
                 capability != "chat:sales"
                 or tools is None
                 or tool_choice not in (None, "auto")
-                or model is not None
                 or response_format is not None
             ):
                 raise BrokerError("unsupported catalog agent request")
@@ -181,7 +186,7 @@ class BrokerClient:
                     model_served=body.get("model_served"),
                 )
             return result
-        result, _fell_back = await self._chat(
+        return await self._chat(
             messages,
             agent=await self._prompt(),
             capability=capability,
@@ -190,9 +195,7 @@ class BrokerClient:
             tool_choice=tool_choice,
             max_tokens=max_tokens,
             temperature=temperature,
-            model=model,
         )
-        return result
 
     async def _chat(
         self,
@@ -205,16 +208,7 @@ class BrokerClient:
         tool_choice: str | dict[str, Any] | None = None,
         max_tokens: int,
         temperature: float,
-        model: str | None,
-        primary: bool = True,
-        primary_schema: dict[str, Any] | None = None,
-    ) -> tuple[BrokerResult, bool]:
-        """`chat` и признак «закреплённая модель отказала, ответ дан цепочкой».
-
-        Признак нужен `structured`: платный повтор по цепочке в цепочке запросов один, и если
-        его уже сделал `chat`, второй (из-за негодного ответа) был бы третьей отправкой.
-        """
-        fell_back = False
+    ) -> BrokerResult:
         if tools is not None and (not tools or response_format is not None):
             raise ValueError("tools must be nonempty and cannot accompany response_format")
         if tool_choice is not None and tools is None:
@@ -233,101 +227,43 @@ class BrokerClient:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
 
-        if primary and self._settings.broker_primary_model:
-            result = await self._primary(capability, payload, primary_schema)
-            if result is not None:
-                return result, False
-
-        if model:
-            try:
-                result = await self._run(capability, {**payload, "model": model})
-            except BrokerCapError:
-                # Дневной cap — свойство проекта, а не модели: повтор его не обойдёт.
-                raise
-            except BrokerError as exc:
-                log.warning(
-                    "broker.pinned_model_failed",
-                    capability=capability,
-                    model=model,
-                    error=str(exc)[:200],
-                )
-                result = await self._run(capability, payload)
-                fell_back = True
-        else:
-            result = await self._run(capability, payload)
+        result = await self._run(payload)
         await self._account(capability, result)
-        return result, fell_back
-
-    async def _primary(
-        self, capability: str, payload: dict[str, Any], schema: dict[str, Any] | None
-    ) -> BrokerResult | None:
-        model = self._settings.broker_primary_model
-        if payload.get("tools") or any(
-            m.get("role") == "tool" or m.get("tool_calls") for m in payload["messages"]
-        ):
-            # Broker rejects no_shell with client tools; its App Server path
-            # does not disable built-in tools. Keep the existing native route.
-            log.info("broker.primary_fallback", model=model, reason="unsupported_tool_protocol")
-            return None
-        subscription = {k: v for k, v in payload.items() if k not in {"max_tokens", "temperature"}}
-        subscription["model"] = model
-        subscription["labels"] = {**payload["labels"], "workflow": "sniffer-primary"}
-        subscription["no_shell"] = True
-        try:
-            reply = await attempt(
-                self._client,
-                self._base_url,
-                self._key,
-                capability,
-                subscription,
-                timeout_s=self._settings.broker_primary_timeout_s,
-                cancel_timeout_s=self._settings.broker_primary_cancel_timeout_s,
-            )
-        except PrimaryStopped as exc:
-            if exc.reason in {"cap", "zero_cap"}:
-                raise BrokerCapError(zero_cap=exc.reason == "zero_cap") from None
-            raise BrokerError(str(exc)) from None
-        if reply is None:
-            log.info("broker.primary_fallback", model=model, reason="unavailable")
-            return None
-        body, job_id = reply
-        result = _result(body, job_id)
-        await self._account(capability, result)
-        if (
-            body.get("billing_type") != "subscription"
-            or result.provider != "codex-sub"
-            or result.model != model
-        ):
-            raise BrokerError("subscription result route or billing not attested")
-        try:
-            if schema is not None:
-                _validated(result, schema)
-            elif (
-                result.refusal
-                or not isinstance(result.text, str)
-                or (not result.text.strip() and not result.tool_calls)
-                or result.finish_reason not in {"stop", "end_turn", "completed", "tool_calls"}
-            ):
-                raise BrokerOutputError("incomplete", result)
-        except BrokerOutputError as exc:
-            log.info("broker.primary_fallback", model=model, reason=exc.reason, job_id=job_id)
-            return None
-        log.info("broker.primary_completed", model=model, job_id=job_id)
         return result
 
-    async def _run(self, capability: str, payload: dict[str, Any]) -> BrokerResult:
-        submit = asyncio.ensure_future(self._submit(capability, payload))
+    async def _run(self, payload: dict[str, Any]) -> BrokerResult:
+        """One job from submit to a terminal state. A stopped caller leaves no job behind."""
+        headers = {"X-Project-Key": self._key}
+        cancel_timeout_s = self._settings.broker_cancel_timeout_s
+        submitted = asyncio.ensure_future(submit(self._client, self._base_url, self._key, payload))
         try:
-            return await self._poll(await asyncio.shield(submit))
+            # Shielded: a caller that goes away mid-submit still needs the id to withdraw the job.
+            job_id = await asyncio.shield(submitted)
+            result = await self._poll(job_id, CHAIN_WAIT_S)
+        except SubmitError as exc:
+            raise _refused(str(exc)) from None
         except asyncio.CancelledError:
-            await withdraw(
-                self._client,
-                self._base_url,
-                {"X-Project-Key": self._key},
-                submit,
-                self._settings.broker_primary_cancel_timeout_s,
-            )
+            await withdraw(self._client, self._base_url, headers, submitted, cancel_timeout_s)
             raise
+        if result is not None:
+            return result
+        stopping = asyncio.ensure_future(
+            cancel_job(self._client, self._base_url, headers, job_id, cancel_timeout_s)
+        )
+        try:
+            late = await asyncio.shield(stopping)
+        except asyncio.CancelledError:
+            # The cancel request itself is not torn off half-way; it has its own deadline.
+            await asyncio.gather(stopping, return_exceptions=True)
+            raise
+        except JobStopped as exc:
+            if exc.reason in {"cap", "zero_cap"}:
+                raise BrokerCapError(zero_cap=exc.reason == "zero_cap") from None
+            raise BrokerError(f"job {job_id}: {exc}") from None
+        if late is None:
+            raise BrokerCapError(f"job {job_id}: no model answered in time", zero_cap=True)
+        # The job finished while it was being cancelled: the answer is as good as any.
+        return _result(*late)
 
     async def structured(
         self,
@@ -342,9 +278,8 @@ class BrokerClient:
         """Request a schema, then independently validate the paid response.
 
         Provider constraints do not prevent truncation or refusal. Never repair
-        output. The only resubmit is ONE unpinned retry for the whole call: either `chat`
-        fell back after a pinned failure, or the pinned model returned invalid output
-        (logged), never both; a cap error is never retried.
+        output and never resubmit: the broker checks the same schema and moves on to the
+        next model of the chain by itself.
         """
         check_schema(schema)
         messages: list[dict[str, Any]] = []
@@ -356,48 +291,15 @@ class BrokerClient:
             "type": "json_schema",
             "json_schema": {"name": schema_name, "strict": True, "schema": schema},
         }
-        pin = pinned_model(self._settings, schema_name)
-        agent = await self._prompt()
-        result, fell_back = await self._chat(
+        result = await self._chat(
             messages,
-            agent=agent,
-            capability=capability,
-            max_tokens=max_tokens,
-            temperature=0.1,
-            model=pin,
-            response_format=response_format,
-            primary_schema=schema,
-        )
-        try:
-            return _validated(result, schema)
-        except BrokerOutputError as exc:
-            # Без закрепления, либо ответ и так дан цепочкой после отказа закреплённой
-            # модели (повтор уже был): вторая платная отправка в одной цепочке запрещена.
-            if pin is None or fell_back:
-                raise
-            # Закреплённая модель ответила, но ответ негоден (слабая модель
-            # ломает схему). Цель бота: не молчать и не ошибаться, поэтому
-            # ОДИН платный повтор по цепочке брокера. Первый ответ уже учтён
-            # в chat() под фактической моделью; повтор учтётся под своей.
-            log.warning(
-                "broker.pinned_model_invalid",
-                capability=capability,
-                model=pin,
-                served_model=result.model,
-                reason=exc.reason,
-                request_id=result.request_id,
-            )
-        retry, _ = await self._chat(
-            messages,
-            agent=agent,
+            agent=await self._prompt(),
             capability=capability,
             max_tokens=max_tokens,
             temperature=0.1,
             response_format=response_format,
-            model=None,
-            primary=False,
         )
-        return _validated(retry, schema)
+        return _validated(result, schema)
 
     async def transcribe(self, audio: bytes, *, filename: str = "voice.ogg") -> str:
         """Голос → текст. Синхронный запрос: у брокера это прокси, не очередь.
@@ -405,6 +307,7 @@ class BrokerClient:
         Отдельным методом, а не через `chat`, потому что это другой протокол:
         multipart с файлом вместо JSON с сообщениями, и свой эндпоинт
         `/v1/transcribe`. Общего у них только ключ проекта и учёт расходов.
+        Цепочка агента сюда не подходит: в ней текстовые модели, звук они не читают.
 
         Ответ отдаёт `request_id` из `usage_log` брокера — тот же якорь, по
         которому связываются расходы обычных вызовов (docs/dashboard.md).
@@ -438,48 +341,33 @@ class BrokerClient:
         )
         return str(body.get("text") or "").strip()
 
-    async def _submit(self, capability: str, payload: dict[str, Any]) -> int:
-        response = await self._client.post(
-            f"{self._base_url}/v1/jobs",
-            params={"capability": capability},
-            headers={"X-Project-Key": self._key, **agent_headers(payload["labels"])},
-            json=payload,
-        )
-        if response.status_code >= 400:
-            raise BrokerError(f"submit {response.status_code}: {response.text[:300]}")
-        job_id: int = response.json()["job_id"]
-        return job_id
-
-    async def _poll(self, job_id: int) -> BrokerResult:
-        deadline = time.monotonic() + self._timeout_s
-        wait_s = 2.0
-
+    async def _poll(self, job_id: int, timeout_s: float) -> BrokerResult | None:
+        """The finished job, or None when it is still running at the deadline."""
+        deadline = time.monotonic() + timeout_s
+        pause_s = 2.0
         while time.monotonic() < deadline:
-            await asyncio.sleep(wait_s)
-            response = await self._client.get(
-                f"{self._base_url}/v1/jobs/{job_id}",
-                headers={"X-Project-Key": self._key},
-            )
+            await asyncio.sleep(pause_s)
+            try:
+                response = await self._client.get(
+                    f"{self._base_url}/v1/jobs/{job_id}", headers={"X-Project-Key": self._key}
+                )
+            except httpx.TransportError as exc:
+                # The job lives on without us: a lost poll must not turn into a second job.
+                log.warning("broker.poll_lost", job_id=job_id, kind=type(exc).__name__)
+                continue
+            if response.status_code >= 500:
+                log.warning("broker.poll_lost", job_id=job_id, kind=str(response.status_code))
+                continue
             if response.status_code >= 400:
                 raise BrokerError(f"poll {response.status_code}: {response.text[:300]}")
-
             body = response.json()
             status = body.get("status")
-
             if status == "done":
                 return _result(body, job_id)
-            if status == "error":
-                error = str(body.get("error", ""))
-                if capped := cap_reason(error):
-                    log.warning("broker.cap_reached", job_id=job_id)
-                    raise BrokerCapError(error, zero_cap=capped == "zero_cap")
-                raise BrokerError(error)
-
-            # Брокер сам подсказывает, когда прийти снова, и расширяет
-            # интервал для долгих задач — уважаем это вместо своего бэкоффа.
-            wait_s = float(body.get("poll_after_s", wait_s))
-
-        raise BrokerError(f"job {job_id} не завершился за {self._timeout_s}s")
+            if status in {"error", "failed", "cancelled"}:
+                raise _refused(str(body.get("error") or f"job {job_id} {status}"))
+            pause_s = min(2.0, max(0.1, float(body.get("poll_after_s") or 2)))
+        return None
 
     async def _account(self, capability: str, result: BrokerResult) -> None:
         """Записать расход. Ошибка учёта не отменяет полученный ответ.
@@ -496,6 +384,13 @@ class BrokerClient:
         # Широкий except намеренно: см. докстринг — ответ уже оплачен.
         except Exception as exc:
             log.warning("broker.usage_not_recorded", kind=type(exc).__name__, error=str(exc))
+
+
+def _refused(error: str) -> BrokerError:
+    if capped := cap_reason(error):
+        log.warning("broker.cap_reached", kind=capped)
+        return BrokerCapError(error, zero_cap=capped == "zero_cap")
+    return BrokerError(error)
 
 
 def _result(body: dict[str, Any], job_id: int) -> BrokerResult:

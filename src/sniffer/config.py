@@ -90,21 +90,9 @@ class Settings(BaseSettings):
     # AIbroker
     broker_url: str = "https://aib.zapleo.com"
     broker_project_key: str = ""
+    # Срок хода каталога и расшифровки голоса; у остальных заданий свой (`broker/jobs.py`).
     broker_timeout_s: int = 120
-    # Empty disables the subscription prefix without changing the old role pins.
-    broker_primary_model: str = Field(
-        default="", pattern=r"^(?:codex-sub/[A-Za-z0-9][A-Za-z0-9._-]*)?$"
-    )
-    broker_primary_timeout_s: float = Field(default=30, ge=1, le=120)
-    broker_primary_cancel_timeout_s: float = Field(default=5, ge=1, le=30)
-    # Закрепление модели по ролям (docs/architecture.md, «Модель по роли»).
-    # Имена сверены с каталогом брокера (providers/specs.py, 04.10.2026).
-    # Пустая строка в .env = не закреплять: идёт цепочка брокера по capability.
-    broker_model_intake: str = "gemini/gemini-3.5-flash-lite"
-    broker_model_planner: str = ""
-    broker_model_offer_screen: str = "gemini/gemini-3.5-flash-lite"
-    broker_model_extraction: str = ""
-    broker_model_guard: str = ""
+    broker_cancel_timeout_s: float = Field(default=5, ge=1, le=30)
 
     # Cloudflare R2 — пусто означает «медиа не сохраняем»
     r2_account_id: str = ""

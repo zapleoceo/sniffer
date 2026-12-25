@@ -783,15 +783,11 @@ async def test_real_mcp_collector_calls_known_source_without_model_tool_json(
 
 
 @pytest.mark.parametrize(
-    ("read", "invalid", "code"),
-    [
-        (11, False, "partial_zero_budget_cap"),
-        (0, False, "zero_budget_cap"),
-        (0, True, "partial_zero_budget_cap"),
-    ],
+    ("read", "code"),
+    [(11, "partial_zero_budget_cap"), (0, "zero_budget_cap")],
 )
 async def test_a_zero_cap_after_any_model_answer_spends_the_attempt(
-    storage: Storage, monkeypatch: pytest.MonkeyPatch, read: int, invalid: bool, code: str
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, read: int, code: str
 ) -> None:
     """The next run reads every listing again, so a partly read one is not free."""
     tasks, sessions, _ = storage
@@ -825,9 +821,7 @@ async def test_a_zero_cap_after_any_model_answer_spends_the_attempt(
         if request.method == "POST":
             submits += 1
             return httpx.Response(202, json={"job_id": submits})
-        if invalid and submits == 1:
-            text = "junk"
-        elif submits <= read:
+        if submits <= read:
             text = json.dumps(FACTS)
         else:
             refusal = "daily budget cap reached: the cap is $0, so paid models are not allowed"
@@ -846,7 +840,7 @@ async def test_a_zero_cap_after_any_model_answer_spends_the_attempt(
             },
         )
 
-    settings = Settings(_env_file=None, broker_primary_model=model)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
     monkeypatch.setattr("sniffer.broker.client.get_settings", lambda: settings)
     client = BrokerClient(httpx.AsyncClient(transport=httpx.MockTransport(broker)))
     monkeypatch.setattr(marketplace_workflow, "CollectorGateway", lambda _: gateway)
@@ -858,7 +852,7 @@ async def test_a_zero_cap_after_any_model_answer_spends_the_attempt(
     assert await collector.Collector(sessions=sessions).tick() == 1
 
     assert catalog.stage.await_count == read
-    assert submits == read + (2 if invalid else 1)
+    assert submits == read + 1
     assert tasks.fail.await_args.args[2] == code
     assert tasks.fail.await_args.kwargs["counts_attempt"] is (code != "zero_budget_cap")
     assert tasks.fail.await_args.kwargs["retry_seconds"] == 3600

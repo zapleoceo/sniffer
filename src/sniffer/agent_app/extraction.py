@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -58,6 +58,24 @@ def observation(original: Original, extracted: dict[str, Any]) -> CatalogObserva
     )
 
 
+def extraction_schema() -> dict[str, Any]:
+    """The schema without references: the broker keeps a schema with `$ref` off subscriptions."""
+    schema = Extracted.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def inline(value: Any) -> Any:
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        rest = {name: inline(item) for name, item in value.items() if name != "$ref"}
+        if "$ref" not in value:
+            return rest
+        return {**inline(definitions[value["$ref"].removeprefix("#/$defs/")]), **rest}
+
+    return cast("dict[str, Any]", inline(schema))
+
+
 async def extract(original: Original, broker: StructuredBroker) -> dict[str, Any]:
     result = await broker.structured(
         original.text,
@@ -73,7 +91,7 @@ async def extract(original: Original, broker: StructuredBroker) -> dict[str, Any
             "the source explicitly supports them; every known attribute needs evidence."
         ),
         schema_name="catalog_facts",
-        schema=Extracted.model_json_schema(),
+        schema=extraction_schema(),
         capability="chat:sales",
         max_tokens=2048,
     )
