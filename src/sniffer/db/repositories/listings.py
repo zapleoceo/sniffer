@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sniffer.db import models
 from sniffer.db.mappers import to_listing
 from sniffer.db.repositories.base import Repository
+from sniffer.db.repositories.corrected_publication import PG1_CORRECTED, corrected_publication
 from sniffer.db.repositories.listing_cleanup import (
     StaleBatch,
     StaleListingCleanup,
@@ -144,7 +145,9 @@ class ListingRepository(Repository):
         Условия те же, что у `search_catalog` (`_filtered`): свойства паспорта отбираются
         здесь же, как у диалога, — иначе слежение и поиск спорили бы о критериях (D3).
         """
-        statement = _filtered(spec).where(models.Listing.id > after_id)
+        statement = _filtered(spec).where(
+            models.Listing.id > after_id, ~corrected_publication(PG1_CORRECTED)
+        )
         if before_id is not None:
             statement = statement.where(models.Listing.id < before_id)
         rows = await self._session.scalars(statement.order_by(models.Listing.id).limit(limit))

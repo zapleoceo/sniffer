@@ -5,24 +5,30 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sniffer.db import models
+from sniffer.db.models.catalog_watches import catalog_watch_delivered
 from sniffer.db.repositories import ListingRepository, PassportRepository, UserRepository
+from sniffer.db.repositories.catalog_watches import CatalogWatchRepository, DueWatch
+from sniffer.db.repositories.corrected_publication import CORRECTED_POSTED_AT, PG1_CORRECTED
+from sniffer.db.repositories.delivery import DeliveryRepository
 from sniffer.db.repositories.listing_enrichment import ListingEnrichmentRepository
 from sniffer.db.repositories.public_catalog import PublicCatalogRepository
+from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.listing_patch import ListingPatch
 from sniffer.domain.motorbike_models import MODEL_SLUGS
 from sniffer.domain.passport import Budget, Category, Currency, Intent, Passport, PricePeriod
 from sniffer.domain.pg1_facts import SPEC_SOURCE, TEXT_SOURCE, TITLE_SOURCE, pg1_patch
 from sniffer.domain.public_catalog import Filters
 from sniffer.domain.records import Listing
+from sniffer.matching.rules import filter_for
 from sniffer.sources.base import RawItem
 from sniffer.worker import monitor, normalize_pg1
 from sniffer.worker.chotot_sync import listing_from_ad
@@ -44,7 +50,7 @@ def _card(
     title: str = "Yamaha PG-1 màu vàng",
     *,
     attributes: dict[str, Any] | None = None,
-    summary: str = "Xe đẹp",
+    summary: str = "Xe chính chủ, giấy tờ đầy đủ",
     number: int = 9101,
 ) -> Listing:
     # Synthetic source title/ids; no real customer's or seller's data.
@@ -67,6 +73,106 @@ def _card(
         if attributes is not None
         else {"brand": "yamaha", "transmission": "semi"},
     )
+
+
+# Public product facts independently verified on the seller listing; no seller identity,
+# contact information, or media. Synthetic IDs are used for every database test.
+TARGET_TITLE = "Yamaha PG-1 2026 1.100 km màu Vàng"
+TARGET_SUMMARY = (
+    "Bán Yamaha PG-1 màu vàng tại Nha Trang. Đời 2026, odo 1100 km, xe gần như mới. "
+    "Đã lắp baga, đèn trợ sáng, pô; thay dầu 500 km, còn bảo hành, có thể chạy thử."
+)
+ADVERSARIAL_TITLES = [
+    "Cần bán pô Yamaha PG-1",
+    "Phuộc sau Yamaha PG-1",
+    "Mâm Yamaha PG-1",
+    "Kính chắn gió Yamaha PG-1",
+    "Đèn trợ sáng Yamaha PG-1",
+    "Bộ ốp Yamaha PG-1",
+    "Cặp gương Yamaha PG-1",
+    "Thanh lý yên Yamaha PG-1",
+    "Yamaha PG-1 pô độ",
+    "Yamaha PG-1 запчасти",
+    "Xe giống Yamaha PG-1",
+    "Tìm mua Yamaha PG-1",
+    "Yamaha PG-1 2026 bộ lạ mới",
+]
+
+
+def test_confirmed_real_offer_shape_with_accessories_in_description_stays_matchable() -> None:
+    card = _card(
+        TARGET_TITLE, summary=TARGET_SUMMARY, attributes={"brand": "yamaha", "transmission": "semi"}
+    )
+    fixed = pg1_patch(card).applied_to(card)
+    assert (fixed.attributes["model"], fixed.attributes["engine_cc"]) == ("pg_1", 114)
+    assert (
+        fixed.attributes["model_source"] == TITLE_SOURCE
+        and fixed.attributes["engine_cc_source"] == SPEC_SOURCE
+    )
+    assert pg1_patch(fixed).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=TARGET_TITLE,
+        text=TARGET_SUMMARY,
+        price_vnd=29_500_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    ingested = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert (ingested.attributes["model"], ingested.attributes["engine_cc"]) == ("pg_1", 114)
+
+
+@pytest.mark.parametrize("title", ADVERSARIAL_TITLES)
+def test_adversarial_part_or_wanted_title_does_not_derive_facts(title: str) -> None:
+    # A model-like description/registration claim must not rescue a non-whole-bike subject.
+    card = _card(
+        title, summary=TARGET_SUMMARY, attributes={"brand": "yamaha", "transmission": "semi"}
+    )
+    assert pg1_patch(card).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=title,
+        text=TARGET_SUMMARY,
+        price_vnd=29_500_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    ingested = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert ingested.attributes.get("model") != "pg_1"
+    assert ingested.attributes.get("engine_cc_source") != SPEC_SOURCE
+
+
+@pytest.mark.parametrize(
+    "title", ["Yamaha PG-1", "Yamaha PG-1 màu vàng", "Yamaha PG-1 2026", "Yamaha PG-1 còn bảo hành"]
+)
+def test_bare_model_or_color_year_warranty_without_vehicle_proof_is_not_normalized(
+    title: str,
+) -> None:
+    assert pg1_patch(_card(title, summary="Đẹp, giá tốt")).is_empty
+
+
+@pytest.mark.parametrize("title", [TARGET_TITLE, "Yamaha PG-1 màu vàng"])
+def test_wanted_description_cannot_supply_or_contradict_whole_bike_sale(title: str) -> None:
+    wanted = "Tìm mua Yamaha PG-1. Xe chính chủ, giấy tờ đầy đủ, odo 1100 km."
+    card = _card(title, summary=wanted, attributes={"brand": "yamaha", "transmission": "semi"})
+    assert pg1_patch(card).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=title,
+        text=wanted,
+        price_vnd=29_500_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    ingested = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert ingested.attributes.get("model") != "pg_1"
+    assert ingested.attributes.get("engine_cc_source") != SPEC_SOURCE
 
 
 @pytest.mark.parametrize("stored", [None, "pg1", "pg-1", "pg_1", "PG 1", "pg", "yamaha_pg1"])
@@ -151,12 +257,15 @@ def test_measured_engine_is_not_overwritten_with_factory_spec(raw: Any, expected
         ("250cc", 250),
         ("110-125cc", None),
         ("125cc / 150cc", None),
+        ("150 phân khối", 150),
+        ("113,7 phân khối", 114),
+        ("110-150 phân khối", None),
     ],
 )
 def test_explicit_seller_cc_is_normalized_and_ambiguity_stays_unknown(
     text: str, expected: int | None
 ) -> None:
-    card = _card(summary=text)
+    card = _card("Xe Yamaha PG-1", summary=text)
     fixed = pg1_patch(card).applied_to(card)
     assert fixed.attributes.get("engine_cc") == expected
     if expected is not None:
@@ -173,7 +282,7 @@ def test_new_raw_offer_uses_same_grounded_normalizer(title: str) -> None:
         external_id="1",
         url="https://www.chotot.com/1.htm",
         title=title,
-        text="Xe đẹp",
+        text="Xe chính chủ, giấy tờ đầy đủ",
         price_vnd=29_500_000,
         posted_at=datetime.now(UTC),
         raw={"motorbiketype": 2},
@@ -253,12 +362,14 @@ async def test_legacy_catalog_and_monitor_keep_strict_filters_and_delivery_ledge
     repo = ListingRepository(db_session)
     candidates = [
         _card(
+            TARGET_TITLE,
+            summary=TARGET_SUMMARY,
             attributes={
                 "model": "pg-1",
                 "engine_cc": None,
                 "brand": "yamaha",
                 "transmission": "semi",
-            }
+            },
         ),
         _card(
             "Honda CB250",
@@ -274,6 +385,20 @@ async def test_legacy_catalog_and_monitor_keep_strict_filters_and_delivery_ledge
     ]
     for row in candidates:
         assert await repo.upsert_external(row)
+    for number, title in enumerate(ADVERSARIAL_TITLES, 9200):
+        raw = RawItem(
+            source="chotot",
+            external_id=str(number),
+            url=f"https://www.chotot.com/{number}.htm",
+            title=title,
+            text=TARGET_SUMMARY,
+            price_vnd=29_500_000,
+            posted_at=now,
+            raw={"motorbiketype": 2},
+        )
+        assert await repo.upsert_external(
+            listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+        )
     stored = (await db_session.execute(select(models.Listing.id, models.Listing.external_id))).all()
     ids = {row.external_id: row.id for row in stored}
     pg1_id, cb_id = ids["9101"], ids["9102"]
@@ -361,3 +486,109 @@ async def test_legacy_catalog_and_monitor_keep_strict_filters_and_delivery_ledge
             select(models.Outbox).where(models.Outbox.subscription_id == subscription.id)
         )
     ).all()
+
+
+async def test_pg1_corrected_publication_is_not_news_for_mcp_or_lagging_monitor(
+    db_session: AsyncSession,
+) -> None:
+    now = datetime.now(UTC)
+    repo = ListingRepository(db_session)
+    old = replace(
+        _card(
+            TARGET_TITLE, summary=TARGET_SUMMARY, attributes={"brand": "yamaha", "model": "pg-1"}
+        ),
+        posted_at=now - timedelta(hours=2),
+    )
+    assert await repo.upsert_external(old)
+    stored = await db_session.scalar(
+        select(models.Listing.id).where(models.Listing.external_id == old.external_id)
+    )
+    assert stored is not None
+    # Watch predates this publication and has not scanned it yet: unchanged ID alone is no guard.
+    watch = DueWatch(
+        id=1,
+        tg_chat_id=881_124,
+        filters=WatchFilters.model_validate(FILTER),
+        created_at=now - timedelta(days=1),
+        after_id=0,
+    )
+    watches = CatalogWatchRepository(db_session)
+    assert await watches.next_listing(watch, cities={CITY}, models=MODEL_SLUGS) is None
+    enrichment = ListingEnrichmentRepository(db_session)
+    (row,) = await enrichment.pg1_page(after_id=0, limit=1, listing_id=stored)
+    patch = pg1_patch(row)
+    assert await enrichment.apply_pg1(row, patch)
+    # Same stale version cannot write a second event; fresh repeat is already normalized.
+    assert not await enrichment.apply_pg1(row, patch)
+    await db_session.commit()
+    (fresh,) = await enrichment.pg1_page(after_id=0, limit=1, listing_id=stored)
+    assert pg1_patch(fresh).is_empty
+    (event,) = (await db_session.scalars(select(models.ListingCleanupEvent))).all()
+    assert event.action == PG1_CORRECTED and event.listing_id == stored
+    assert event.before[CORRECTED_POSTED_AT] == row.posted_at.isoformat()
+
+    # Public search gains the corrected offer, but a pending MCP delivery does not.
+    catalog = PublicCatalogRepository(db_session, cities={CITY}, models=MODEL_SLUGS)
+    found = (await catalog.page(Filters.model_validate(FILTER), before_id=None, limit=50)).items
+    assert [listing.id for listing in found] == [stored]
+    assert await watches.next_listing(watch, cities={CITY}, models=MODEL_SLUGS) is None
+    assert await db_session.scalar(select(func.count()).select_from(catalog_watch_delivered)) == 0
+    lagging = filter_for(
+        Passport(intent=Intent.BUY, category=Category.MOTORBIKE, city=CITY), now=now
+    )
+    assert lagging is not None
+    assert not await repo.match(lagging, after_id=0)
+    # A candidate already read before the correction must still be refused at actual enqueue.
+    user = await UserRepository(db_session).get_or_create(881_124)
+    assert user.id is not None
+    passport = await PassportRepository(db_session).save_new(
+        user.id, Passport(intent=Intent.BUY, category=Category.MOTORBIKE, city=CITY)
+    )
+    subscription = models.Subscription(
+        user_id=user.id,
+        passport_root=passport.root,
+        hard_filter={"strict": FILTER},
+        since_listing_id=0,
+        scan_listing_id=0,
+    )
+    db_session.add(subscription)
+    await db_session.flush()
+    assert not await DeliveryRepository(db_session).enqueue(
+        subscription_id=subscription.id,
+        user_id=user.id,
+        listing_id=stored,
+        score=1.0,
+        payload={},
+        now=now,
+    )
+    assert subscription.since_listing_id == subscription.scan_listing_id == 0
+    assert subscription.hard_filter == {"strict": FILTER}
+    assert await db_session.scalar(select(func.count()).select_from(models.Notification)) == 0
+    assert await db_session.scalar(select(func.count()).select_from(models.Outbox)) == 0
+
+    # A genuinely later publication is news again. No blanket suppression or fake receipts.
+    await db_session.execute(
+        update(models.Listing).where(models.Listing.id == stored).values(posted_at=now)
+    )
+    next_offer = await watches.next_listing(watch, cities={CITY}, models=MODEL_SLUGS)
+    assert next_offer is not None and next_offer.id == stored
+    assert [row.id for row in await repo.match(lagging, after_id=0)] == [stored]
+
+    # Fresh ingest is not a correction, so no suppression event is created for it.
+    raw = RawItem(
+        source="chotot",
+        external_id="9399",
+        url="https://www.chotot.com/9399.htm",
+        title=TARGET_TITLE,
+        text=TARGET_SUMMARY,
+        price_vnd=29_500_000,
+        posted_at=now,
+        raw={"motorbiketype": 2},
+    )
+    assert await repo.upsert_external(listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE))
+    new_watch = replace(watch, after_id=stored)
+    fresh_offer = await watches.next_listing(new_watch, cities={CITY}, models=MODEL_SLUGS)
+    assert fresh_offer is not None and fresh_offer.id != stored
+    assert (
+        await db_session.scalar(select(func.count()).select_from(models.ListingCleanupEvent)) == 1
+    )

@@ -194,7 +194,9 @@ def listing_from_ad(item: RawItem, *, city: str, category: Category) -> Listing:
     attributes.update(structured)
     # PG-1 catalog facts are grounded in the actual seller title, not incidental mentions
     # in the description. Read decimal displacement without the query parser's integer suffix.
-    confirmed = category is Category.MOTORBIKE and confirmed_pg1_title(item.title, attributes)
+    confirmed = category is Category.MOTORBIKE and confirmed_pg1_title(
+        item.title, attributes, summary=item.text
+    )
     if confirmed:
         if "engine_cc" not in structured:
             attributes.pop("engine_cc", None)

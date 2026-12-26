@@ -14,10 +14,17 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import asyncpg
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sniffer.db import models
+from sniffer.db.repositories.corrected_publication import (
+    CORRECTED_POSTED_AT,
+    PG1_CORRECTED,
+    PRICE_CORRECTED,
+    corrected_publication,
+)
 from sniffer.db.repositories.listing_enrichment import (
     ListingEnrichmentRepository,
     page_statement,
@@ -146,8 +153,58 @@ async def test_pg1_update_is_attributes_only_and_guards_seller_summary_and_row()
     assert "listings.source =" in where and "listings.is_active IS true" in where
     assert "chotot" in params.values()
     assert all(name not in text for name in ("subscriptions", "notifications", "outbox"))
+    assert "listings.posted_at =" in where
+    event_sql, event_params = compiled(session.statements[1])
+    assert "INSERT INTO listing_cleanup_events" in event_sql
+    assert event_params["action"] == PG1_CORRECTED
+    assert event_params["before"] == {
+        CORRECTED_POSTED_AT: card(41).posted_at.isoformat(),
+        "changed_fields": ["engine_cc", "model"],
+    }
+    assert session.events == ["savepoint", "savepoint", "execute", "release", "execute", "release"]
     with pytest.raises(ValueError, match="only update exact-model attributes"):
         await repository(session).apply_pg1(card(41), PATCH)
+
+
+async def test_pg1_stale_or_provenance_only_writes_no_correction_event() -> None:
+    stale = FakeSession(rowcount=0)
+    patch = ListingPatch(attributes={"engine_cc": 114})
+    assert not await repository(stale).apply_pg1(card(41), patch)
+    assert len(stale.statements) == 1
+    same = FakeSession()
+    assert await repository(same).apply_pg1(
+        card(41), ListingPatch(attributes={"model_source": "proof"})
+    )
+    assert len(same.statements) == 1
+
+
+async def test_pg1_event_failure_rolls_back_the_outer_savepoint() -> None:
+    class EventFailure(Exception):
+        pass
+
+    class EventFails(FakeSession):
+        async def execute(self, statement: Any) -> Any:
+            if self.statements:
+                self.events.append("event_failure")
+                raise EventFailure
+            return await super().execute(statement)
+
+    session = EventFails()
+    with pytest.raises(EventFailure):
+        await repository(session).apply_pg1(card(41), ListingPatch(attributes={"engine_cc": 114}))
+    assert session.events[-2:] == ["event_failure", "rollback"]
+
+
+def test_publication_guard_is_correlated_and_uses_both_event_types() -> None:
+    sql, params = compiled(
+        select(models.Listing.id).where(~corrected_publication(PRICE_CORRECTED, PG1_CORRECTED))
+    )
+    assert "listing_cleanup_events.listing_id = listings.id" in sql
+    assert (
+        "FROM listing_cleanup_events" in sql and "FROM listing_cleanup_events, listings" not in sql
+    )
+    assert " >= listings.posted_at" in sql
+    assert [PRICE_CORRECTED, PG1_CORRECTED] in params.values()
 
 
 async def test_a_refusal_rolls_the_savepoint_back_and_is_not_swallowed() -> None:

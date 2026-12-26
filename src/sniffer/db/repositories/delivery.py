@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sniffer.db import models
 from sniffer.db.mappers import to_subscription_state
 from sniffer.db.repositories.base import Repository
+from sniffer.db.repositories.corrected_publication import PG1_CORRECTED, corrected_publication
 from sniffer.db.repositories.passports import PassportRepository
 from sniffer.db.repositories.quota import QuotaRepository
 from sniffer.domain.monitoring import OVERFLOW_KIND
@@ -109,8 +110,8 @@ class DeliveryRepository(Repository):
         """Поставить карточку в очередь и запомнить, что она отправлена.
 
         `False` — карточка не поставлена: либо она уже была в очереди этой подписки, либо
-        подписка в момент `now` не вправе получать (истекла, на паузе). В обоих случаях
-        в базе не появляется ни строки.
+        подписка в момент `now` не вправе получать (истекла, на паузе), либо это исправленная
+        старая публикация. Во всех этих случаях в базе не появляется ни строки.
 
         Обе записи одной транзакцией и в этом порядке. `ON CONFLICT DO NOTHING`
         по `(subscription_id, listing_id)` — не перестраховка: воркер идёт
@@ -148,7 +149,12 @@ class DeliveryRepository(Repository):
             literal(listing_id, BigInteger),
             literal(score, REAL),
             literal(moment, DateTime(timezone=True)),
-        ).where(exists().where(models.Subscription.id == subscription_id, entitled(moment)))
+        ).where(
+            exists().where(models.Subscription.id == subscription_id, entitled(moment)),
+            # A match read before correction can reach strict matching after its commit.
+            # Check the publication again in the actual insertion, not only the earlier page.
+            exists().where(models.Listing.id == listing_id, ~corrected_publication(PG1_CORRECTED)),
+        )
         noted = await self._session.execute(
             pg_insert(table)
             .from_select(["subscription_id", "listing_id", "score", "created_at"], still_entitled)

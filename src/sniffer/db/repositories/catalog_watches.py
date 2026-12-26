@@ -10,18 +10,20 @@ from secrets import token_urlsafe
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import DateTime, Select, select, text
+from sqlalchemy import Select, select, text
 
 from sniffer.db.models import (
     Listing,
-    ListingCleanupEvent,
     catalog_watch_credentials,
     catalog_watch_delivered,
 )
 from sniffer.db.repositories.base import Repository
+from sniffer.db.repositories.corrected_publication import (
+    PG1_CORRECTED,
+    PRICE_CORRECTED,
+    corrected_publication,
+)
 from sniffer.db.repositories.listing_filters import apply_filters
-from sniffer.db.repositories.price_correction import ACTION as PRICE_CORRECTED
-from sniffer.db.repositories.price_correction import POSTED_AT as CORRECTED_POSTED_AT
 from sniffer.db.repositories.public_catalog import _card, _public_rows
 from sniffer.domain.catalog_watches import WatchFilters
 from sniffer.domain.public_catalog import PublicListing
@@ -179,20 +181,8 @@ class CatalogWatchRepository(Repository):
             .correlate(Listing)
             .exists()
         )
-        # An old card whose stored price was corrected later is not news, even if it now fits.
-        # The mark names the publication it corrected, so any later repost counts again, even
-        # one posted before the correction but collected after it.
-        corrected = (
-            select(ListingCleanupEvent.id)
-            .where(ListingCleanupEvent.listing_id == Listing.id)
-            .where(ListingCleanupEvent.action == PRICE_CORRECTED)
-            .where(
-                ListingCleanupEvent.before[CORRECTED_POSTED_AT].astext.cast(DateTime(timezone=True))
-                >= Listing.posted_at
-            )
-            .correlate(Listing)
-            .exists()
-        )
+        # An in-place price/model correction is not news; only a later publication is.
+        corrected = corrected_publication(PRICE_CORRECTED, PG1_CORRECTED)
         query = apply_filters(_public_rows(cities), watch.filters, models)
         query = query.where(
             Listing.id > watch.after_id, Listing.posted_at >= watch.created_at, ~seen, ~corrected

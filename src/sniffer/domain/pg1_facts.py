@@ -1,7 +1,9 @@
 """Ground an exact Yamaha PG-1 marketplace offer without relaxing strict filters.
 
-Only a seller title naming the exact model and Yamaha is evidence for the fallback. Existing
-model/brand/body/gearbox contradictions and accessory/comparison titles stop inference. The
+A seller title must describe the whole bike, not merely contain its model name. A positive
+subject grammar plus vehicle-specific evidence (mileage, registration, or a whole-bike noun)
+prevents parts, wanted ads, and comparisons from proving the model. Existing contradictions
+stop inference. The
 manufacturer's 113.7 cc is used only if displacement is missing and no explicit competing
 number exists. An existing measured displacement is never replaced by the factory figure.
 """
@@ -25,7 +27,7 @@ from sniffer.domain.motorbike_models import (
 )
 from sniffer.domain.records import Listing
 
-TITLE_SOURCE = "chotot_exact_title"
+TITLE_SOURCE = "chotot_whole_bike_evidence"
 SPEC_SOURCE = "yamaha_pg1_manufacturer_spec"
 TEXT_SOURCE = "offer_text"
 PG1_PATCH_KEYS = frozenset(
@@ -36,15 +38,62 @@ _DASHES = str.maketrans("‐‑‒–—−", "------")
 _PG1 = re.compile(r"(?<!\w)pg[-_ ]?1(?!\w)")
 _PG1_ATTRIBUTE = re.compile(r"(?:yamaha[-_ ]+)?pg[-_ ]?1")
 _YAMAHA = re.compile(r"\b(?:yamaha|ямаха)\b")
-_ACCESSORY_OR_COMPARISON = re.compile(
-    r"(?:\b(?:phụ tùng|phụ kiện|linh kiện|đồ chơi|parts?|accessor(?:y|ies)|комплект|запчасти)\s+"
-    r"(?:cho|for|для)\b|\b(?:for|dành cho|для)\s+(?:yamaha\s+)?pg[-_ ]?1\b|"
-    r"\b(?:vs\.?|compare|so với|сравнение)\b|"
-    r"\bpg[-_ ]?1\s+(?:seat|parts?|accessor(?:y|ies)|phụ tùng|phụ kiện|линейка запчастей)\b|"
-    r"^(?:(?:bán|mới)\s+)?(?:yên|pô|lốp|ốp|gương|baga|tem|phụ tùng|phụ kiện|"
-    r"đồ chơi|linh kiện|parts?|seat|tyre|"
-    r"accessor(?:y|ies)|запчасти|сиденье)\b)"
+# Positive seller-title grammar. An arbitrary word before or after the model is not an
+# allowed subject/vehicle descriptor, so an unseen accessory cannot pass merely because
+# it was missing from a denylist. A bare model name/color is insufficient without proof.
+_SALE = r"(?:cần\s+bán|bán|thanh\s+lý|for\s+sale|selling|прода(?:м|ю)|продажа)"
+_VEHICLE = r"(?:xe(?:\s+(?:máy|số|mô tô))?|motorbike|motorcycle|мотоцикл|байк)"
+_MODEL_SUBJECT = r"(?:(?:yamaha|ямаха)\s+)?pg[-_ ]?1(?!\w)"
+_YEAR = r"(?:(?:đời|năm|sản xuất)\s+)?(?:19|20)[0-9]{2}"
+_MILEAGE = (
+    r"(?:(?:odo|đã đi|mới đi|đã chạy|chạy|đi|пробег)\s*[:=]?\s*)?"
+    r"(?:[0-9]{1,3}(?:[., ][0-9]{3})+|[0-9]{1,6})\s*km(?!\w)"
 )
+_DOCS = (
+    r"(?:chính chủ|giấy tờ đầy đủ|đầy đủ giấy tờ|đăng ký(?:\s+(?:19|20)[0-9]{2})?|"
+    r"bao sang tên|с документами)"
+)
+_COLOR = (
+    r"(?:(?:màu|color|цвет)\s+)?(?:vàng|đen|trắng|đỏ|cam|xanh(?:\s+(?:lá|dương|rêu|đen))?|"
+    r"bạc|yellow|black|white|red|blue|ж[её]лтый|ч[её]рный)"
+)
+_VARIANT = (
+    r"(?:abs|standard|limited|bản tiêu chuẩn|bản giới hạn|phiên bản abs|"
+    r"xe mới|mới|zin|nguyên zin|còn bảo hành)"
+)
+_CC_UNIT = r"(?:cc|cm\s*[3³]|см\s*[3³]|кубик\w*|куб\w*|сс|phân\s+khối)"
+_TITLE_CC = r"[0-9]{2,4}(?:[.,][0-9]{1,3})?\s*" + _CC_UNIT
+_TAIL = rf"(?:{_YEAR}|{_MILEAGE}|{_DOCS}|{_COLOR}|{_VARIANT}|{_TITLE_CC})"
+_TITLE = re.compile(
+    rf"^\s*(?:{_SALE}\s+)?(?:(?P<whole>{_VEHICLE})\s+)?{_MODEL_SUBJECT}"
+    rf"(?:[\s,;:-]+{_TAIL})*\s*[.!]?\s*$"
+)
+_VEHICLE_FACT = re.compile(rf"(?:\b{_MILEAGE}|\b{_DOCS}\b)")
+# A description can establish the vehicle only after the title passed the positive grammar.
+# Later descriptions legitimately mention installed accessories, so never deny them globally.
+_SUMMARY_SUBJECT = re.compile(
+    rf"^\s*(?:{_SALE}\s+)?(?:"
+    rf"{_VEHICLE}\s+(?:{_MODEL_SUBJECT}|chính chủ|đẹp|mới|zin|nguyên zin|đã đi|đã chạy)"
+    rf"|{_SALE}\s+{_MODEL_SUBJECT}(?=\s*(?:$|[,.!;]|{_TAIL}|tại\b)))"
+)
+
+
+_WANTED_SUBJECT = re.compile(
+    r"^\s*(?:tìm\s+mua|cần\s+mua|muốn\s+mua|looking\s+to\s+buy|wanted|куплю|ищу|хочу купить)\b"
+)
+
+
+def _whole_bike_offer(title: str, summary: str) -> bool:
+    match = _TITLE.fullmatch(title)
+    if match is None or _WANTED_SUBJECT.search(summary):
+        return False
+    return bool(
+        match.group("whole")
+        or _VEHICLE_FACT.search(title)
+        or (_SUMMARY_SUBJECT.search(summary) and _VEHICLE_FACT.search(summary))
+    )
+
+
 # Other named bodies are a contradiction even if a loosely parsed model says PG-1.
 _OTHER_BODIES = tuple(
     re.compile(pattern)
@@ -59,12 +108,9 @@ _OTHER_UNDERBONES = tuple(
     if entry.body == BODY_UNDERBONE and entry.slug != PG1_MODEL
 )
 _CC_NUMBER = re.compile(r"[0-9]{1,5}(?:[.,][0-9]{1,3})?")
-_CC_RANGE = re.compile(
-    r"(?<!\d)\d{2,4}\s*[-~]\s*\d{2,4}\s*(?:cc|cm[3³]|куб\w*|сс)(?!\w)", re.IGNORECASE
-)
+_CC_RANGE = re.compile(r"(?<!\d)\d{2,4}\s*[-~]\s*\d{2,4}\s*" + _CC_UNIT + r"(?!\w)", re.IGNORECASE)
 _CC_TEXT = re.compile(
-    r"(?<![\w.,])([0-9]{2,4}(?:[.,][0-9]{1,3})?)\s*"
-    r"(?:cc|cm\s*[3³]|см\s*[3³]|кубик\w*|куб\w*|сс)(?!\w)",
+    r"(?<![\w.,])([0-9]{2,4}(?:[.,][0-9]{1,3})?)\s*" + _CC_UNIT + r"(?!\w)",
     re.IGNORECASE,
 )
 
@@ -82,10 +128,10 @@ def pg1_alias(value: object) -> bool:
     return isinstance(value, str) and _PG1_ATTRIBUTE.fullmatch(_text(value).strip()) is not None
 
 
-def confirmed_pg1_title(title: str, attributes: dict[str, Any]) -> bool:
-    """Unambiguous title, Yamaha identity, and no conflicting structured body/model facts."""
+def confirmed_pg1_title(title: str, attributes: dict[str, Any], *, summary: str = "") -> bool:
+    """Exact whole-bike title, independent vehicle evidence, no conflicting structured facts."""
     title = _text(title)
-    if _PG1.search(title) is None or _ACCESSORY_OR_COMPARISON.search(title):
+    if _PG1.search(title) is None or not _whole_bike_offer(title, _text(summary)):
         return False
     brand, model = attributes.get("brand"), attributes.get("model")
     if not _missing(brand) and (not isinstance(brand, str) or _text(brand) != "yamaha"):
@@ -137,13 +183,13 @@ def pg1_patch(listing: Listing) -> ListingPatch:
         or listing.category != "motorbike"
         or listing.deal_type != "sell"
         or not listing.is_active
-        or not confirmed_pg1_title(listing.title, attrs)
+        or not confirmed_pg1_title(listing.title, attrs, summary=listing.summary)
     ):
         return ListingPatch(outcomes=("pg1.not_confirmed",))
     patch: dict[str, Any] = {}
     if attrs.get("model") != PG1_MODEL:
         patch["model"] = PG1_MODEL
-    if attrs.get("model_source") is None:
+    if attrs.get("model_source") in (None, "chotot_exact_title"):
         patch["model_source"] = TITLE_SOURCE
 
     raw = attrs.get("engine_cc")
