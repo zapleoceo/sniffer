@@ -25,13 +25,15 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, Select, Table, Text, Update, bindparam, select, update
+from sqlalchemy import ColumnElement, Select, Table, Text, Update, bindparam, insert, select, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from sniffer.db import models
 from sniffer.db.mappers import to_listing
 from sniffer.db.repositories.base import Repository
+from sniffer.db.repositories.corrected_publication import CORRECTED_POSTED_AT, PG1_CORRECTED
 from sniffer.domain.listing_patch import ListingPatch, ListingWithText
+from sniffer.domain.pg1_facts import PG1_PATCH_KEYS
 from sniffer.domain.records import Listing
 
 # Что строка обязана сохранить с момента чтения, чтобы запись по ней была верна:
@@ -123,6 +125,57 @@ class ListingEnrichmentRepository(Repository):
         statement = page_statement(source, after_id=after_id, limit=limit)
         rows = (await self._session.execute(statement)).all()
         return [ListingWithText(to_listing(listing), text) for listing, text in rows]
+
+    async def pg1_page(
+        self, *, after_id: int, limit: int, listing_id: int | None = None
+    ) -> list[Listing]:
+        """Narrow, bounded board candidate scan; the exact title rule is in domain/pg1_facts."""
+        table = models.Listing
+        query = select(table).where(
+            table.source == "chotot",
+            table.category == "motorbike",
+            table.deal_type == "sell",
+            table.is_active.is_(True),
+            table.id > after_id,
+            table.title.ilike("%pg%1%"),
+        )
+        if listing_id is not None:
+            query = query.where(table.id == listing_id)
+        rows = await self._session.scalars(
+            query.order_by(table.id).limit(limit).execution_options(populate_existing=True)
+        )
+        return [to_listing(row) for row in rows]
+
+    async def apply_pg1(self, row: Listing, patch: ListingPatch) -> bool:
+        """CAS for exact-model facts only: both seller title and description are read evidence."""
+        if patch.columns or patch.remove or not patch.attributes.keys() <= PG1_PATCH_KEYS:
+            raise ValueError("PG-1 normalization may only update exact-model attributes")
+        table = models.Listing
+        # The snapshot and correction are one savepoint: without its event, no corrected
+        # model/volume becomes eligible for retro-delivery. A real repost must fail this CAS.
+        changed = sorted({"model", "engine_cc"} & patch.attributes.keys())
+        async with self._session.begin_nested():
+            if not await self.apply(
+                row,
+                patch,
+                table.source == "chotot",
+                table.is_active.is_(True),
+                table.summary.is_not_distinct_from(row.summary),
+                table.posted_at == row.posted_at,
+            ):
+                return False
+            if changed:
+                await self._session.execute(
+                    insert(models.ListingCleanupEvent).values(
+                        listing_id=row.id,
+                        action=PG1_CORRECTED,
+                        before={
+                            CORRECTED_POSTED_AT: row.posted_at.isoformat(),
+                            "changed_fields": changed,
+                        },
+                    )
+                )
+        return True
 
     async def apply(self, row: Listing, patch: ListingPatch, *also: ColumnElement[bool]) -> bool:
         """Записать патч. `True` — записано; `False` — строка успела измениться.

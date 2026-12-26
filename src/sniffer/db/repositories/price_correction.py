@@ -16,13 +16,12 @@ from sqlalchemy import ColumnElement, func, select, text
 
 from sniffer.db import models
 from sniffer.db.mappers import to_listing
+from sniffer.db.repositories.corrected_publication import CORRECTED_POSTED_AT as POSTED_AT
+from sniffer.db.repositories.corrected_publication import PRICE_CORRECTED as ACTION
 from sniffer.db.repositories.listing_enrichment import ListingEnrichmentRepository
 from sniffer.domain.listing_dedup import PRICE_ATTRIBUTES
 from sniffer.domain.listing_patch import ListingPatch, ListingWithText
 from sniffer.domain.records import Listing
-
-ACTION = "price_role"
-POSTED_AT = "corrected_posted_at"  # ключ снимка: `posted_at` исправленной публикации
 
 
 def _same_old_post(row: Listing, min_age: timedelta) -> list[ColumnElement[bool]]:

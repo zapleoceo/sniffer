@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from sniffer.db import models
+from sniffer.db.repositories.corrected_publication import CORRECTED_POSTED_AT, PG1_CORRECTED
 from sniffer.db.repositories.delivery import DeliveryRepository
 from sniffer.db.repositories.monitors import ERROR_LIMIT, MonitorRepository, _due_statement
 from tests.monitor_support import Recorder, params_of, sql_of
@@ -298,14 +299,21 @@ async def test_enqueue_checks_the_right_to_receive_inside_the_insert() -> None:
     assert sql.startswith(
         "INSERT INTO notifications (subscription_id, listing_id, score, created_at) SELECT "
     )
-    assert "WHERE EXISTS (SELECT * FROM subscriptions WHERE subscriptions.id = " in sql
+    assert "EXISTS (SELECT * FROM subscriptions WHERE subscriptions.id = " in sql
     assert ENTITLED in sql
     assert "ON CONFLICT (subscription_id, listing_id) DO NOTHING RETURNING notifications.id" in sql
     assert params_of(insert)["expires_at_1"] == MOMENT, "срок судят по моменту прохода"
     # Что именно вставляется и в каком порядке: подписка, карточка, оценка, слот суток — и
     # те же подписка и момент в проверке права. Перепутанные идентификаторы лежали бы в
     # чужой строке, а не падали бы ошибкой.
-    assert list(params_of(insert).values()) == [1, 3, 0.9, MOMENT, 1, MOMENT]
+    values = list(params_of(insert).values())
+    assert values[:6] == [1, 3, 0.9, MOMENT, 1, MOMENT]
+    # The second eligibility check uses the very same listing, not a delivery receipt.
+    assert "FROM listings WHERE listings.id = " in sql
+    assert "listing_cleanup_events.listing_id = listings.id" in sql
+    assert " >= listings.posted_at" in sql
+    assert 3 in values[6:] and [PG1_CORRECTED] in values[6:]
+    assert CORRECTED_POSTED_AT in values[6:]
 
 
 async def test_the_claim_and_the_enqueue_ask_one_and_the_same_predicate() -> None:

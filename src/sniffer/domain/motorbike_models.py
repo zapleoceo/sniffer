@@ -87,6 +87,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 
 from sniffer.domain.passport import Category
 
@@ -97,6 +98,13 @@ BODY_SCOOTER = "tay_ga"  # вариатор, «скутер» в русском 
 BODY_UNDERBONE = "xe_so"  # лапка без ручного сцепления
 BODY_MANUAL = "con_tay"  # ручное сцепление
 BODY_ELECTRIC = "xe_dien"  # электро
+
+# PG-1 is an exact model, unlike variable-displacement families. Yamaha Vietnam's
+# specification is 113.7 cm³; the catalog stores nearest integer cc, half-up.
+PG1_MODEL = "pg_1"
+PG1_SPEC_CC = Decimal("113.7")
+PG1_ROUNDED_CC = int(PG1_SPEC_CC.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
 BODY_TYPES = (BODY_SCOOTER, BODY_UNDERBONE, BODY_MANUAL, BODY_ELECTRIC)
 
 # Коробка следует из кузова, а не пишется у каждой модели своей колонкой:
@@ -188,7 +196,7 @@ MOTORBIKE_MODELS: tuple[MotorbikeModel, ...] = (
     MotorbikeModel("nvx", "yamaha", BODY_SCOOTER, ("nvx",), 155),
     MotorbikeModel("sirius", "yamaha", BODY_UNDERBONE, ("sirius", "сириус"), 110),
     # Yamaha VN standard/ABS specification: 113.7 cm³, four gears, centrifugal clutch.
-    MotorbikeModel("pg_1", "yamaha", BODY_UNDERBONE, (), 114, r"\bpg[- _]?1\b"),
+    MotorbikeModel(PG1_MODEL, "yamaha", BODY_UNDERBONE, (), PG1_ROUNDED_CC, r"\bpg[-‐‑‒–—− _]?1\b"),
     MotorbikeModel("exciter", "yamaha", BODY_MANUAL, ("exciter", "эксайтер"), 150),
     # Yamaha R15 — спортбайк с ручным сцеплением (côn tay), поэтому МЕХАНИКА, а не
     # скутер (chotot_reference: R15 в MOTORBIKE_TYPE_MANUAL). Написание — код, как
