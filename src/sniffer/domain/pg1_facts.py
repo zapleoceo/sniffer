@@ -48,22 +48,28 @@ _YEAR = r"(?:(?:đời|năm|sản xuất)\s+)?(?:19|20)[0-9]{2}"
 _MILEAGE = (
     r"(?:(?:odo|đã đi|mới đi|đã chạy|chạy|đi|пробег)\s*[:=]?\s*)?"
     r"(?:[0-9]{1,3}(?:[., ][0-9]{3})+|[0-9]{1,6})\s*km(?!\w)"
+    r"|\bodo\s*[:=]?\s*[0-9]{1,3}k(?!\w)"
 )
 _DOCS = (
     r"(?:chính chủ|giấy tờ đầy đủ|đầy đủ giấy tờ|đăng ký(?:\s+(?:19|20)[0-9]{2})?|"
-    r"bao sang tên|с документами)"
+    r"bao sang tên|biển(?: số)?\s+[0-9]{2}|с документами)"
 )
 _COLOR = (
-    r"(?:(?:màu|color|цвет)\s+)?(?:vàng|đen|trắng|đỏ|cam|xanh(?:\s+(?:lá|dương|rêu|đen))?|"
-    r"bạc|yellow|black|white|red|blue|ж[её]лтый|ч[её]рный)"
+    r"(?:(?:màu|color|цвет)\s+)?(?:vàng|đen|trắng|đỏ|cam|xanh(?:\s+(?:lá|dương|rêu|đen|xám|infinity))?|"
+    r"bạc|xám|nâu(?:\s+cát)?|be|yellow|black|white|red|blue|ж[её]лтый|ч[её]рный)"
 )
 _VARIANT = (
     r"(?:abs|standard|limited|bản tiêu chuẩn|bản giới hạn|phiên bản abs|"
-    r"xe mới|mới|zin|nguyên zin|còn bảo hành)"
+    r"xe mới|xe như mới|xe đẹp|xe nguyên bản|như mới|gần như mới|mới nguyên|"
+    r"mới|đẹp|máy zin|zin|nguyên zin|còn bảo hành)"
 )
-_CC_UNIT = r"(?:cc|cm\s*[3³]|см\s*[3³]|кубик\w*|куб\w*|сс|phân\s+khối)"
+_CC_UNIT = r"(?:cc|cm\s*[3³]|см\s*[3³]|кубик\w*|куб\w*|сс|(?:phân\s+khối|phan\s+khoi))"
 _TITLE_CC = r"[0-9]{2,4}(?:[.,][0-9]{1,3})?\s*" + _CC_UNIT
-_TAIL = rf"(?:{_YEAR}|{_MILEAGE}|{_DOCS}|{_COLOR}|{_VARIANT}|{_TITLE_CC})"
+# Common seller shorthand for price and registration locality; these are descriptors,
+# not independent whole-bike evidence. Unrecognized accessory nouns still fail the title.
+_PRICE = r"[0-9]{1,3}(?:[.,][0-9]{1,3})?\s*(?:tr|triệu)"
+_LOCATION = r"(?:nha trang|khánh hòa|bstp|biển số tp|biển số thành phố)"
+_TAIL = rf"(?:{_YEAR}|{_MILEAGE}|{_DOCS}|{_COLOR}|{_VARIANT}|{_TITLE_CC}|{_PRICE}|{_LOCATION})"
 _TITLE = re.compile(
     rf"^\s*(?:{_SALE}\s+)?(?:(?P<whole>{_VEHICLE})\s+)?{_MODEL_SUBJECT}"
     rf"(?:[\s,;:-]+{_TAIL})*\s*[.!]?\s*$"
@@ -72,9 +78,9 @@ _VEHICLE_FACT = re.compile(rf"(?:\b{_MILEAGE}|\b{_DOCS}\b)")
 # A description can establish the vehicle only after the title passed the positive grammar.
 # Later descriptions legitimately mention installed accessories, so never deny them globally.
 _SUMMARY_SUBJECT = re.compile(
-    rf"^\s*(?:{_SALE}\s+)?(?:"
+    rf"^\s*(?:(?:chính chủ\s+)?{_SALE}\s+)?(?:"
     rf"{_VEHICLE}\s+(?:{_MODEL_SUBJECT}|chính chủ|đẹp|mới|zin|nguyên zin|đã đi|đã chạy)"
-    rf"|{_SALE}\s+{_MODEL_SUBJECT}(?=\s*(?:$|[,.!;]|{_TAIL}|tại\b)))"
+    rf"|{_MODEL_SUBJECT}(?=\s*(?:$|[,.!;]|{_TAIL}|tại\b)))"
 )
 
 
@@ -83,9 +89,17 @@ _WANTED_SUBJECT = re.compile(
 )
 
 
+# Contradictory seller intent, not incidental accessory mentions. A seller can list
+# installed accessories but cannot explicitly say that the bike itself is not for sale.
+_NOT_WHOLE_SALE = re.compile(
+    rf"\bkhông\s+bán\s+xe\b|\bchỉ\s+bán\s+(?!{_VEHICLE}\b|{_MODEL_SUBJECT})\w+"
+    r"|(?:^|[.;!\n])\s*(?:cần\s+)?cho\s+thuê\b"
+)
+
+
 def _whole_bike_offer(title: str, summary: str) -> bool:
     match = _TITLE.fullmatch(title)
-    if match is None or _WANTED_SUBJECT.search(summary):
+    if match is None or _WANTED_SUBJECT.search(summary) or _NOT_WHOLE_SALE.search(summary):
         return False
     return bool(
         match.group("whole")
@@ -108,11 +122,41 @@ _OTHER_UNDERBONES = tuple(
     if entry.body == BODY_UNDERBONE and entry.slug != PG1_MODEL
 )
 _CC_NUMBER = re.compile(r"[0-9]{1,5}(?:[.,][0-9]{1,3})?")
-_CC_RANGE = re.compile(r"(?<!\d)\d{2,4}\s*[-~]\s*\d{2,4}\s*" + _CC_UNIT + r"(?!\w)", re.IGNORECASE)
-_CC_TEXT = re.compile(
-    r"(?<![\w.,])([0-9]{2,4}(?:[.,][0-9]{1,3})?)\s*" + _CC_UNIT + r"(?!\w)",
-    re.IGNORECASE,
+_CC_VALUE = r"[0-9]{2,4}(?:[.,][0-9]{1,3})?"
+_CC_RANGE_VALUE = rf"{_CC_VALUE}\s*[-~]\s*{_CC_VALUE}"
+_CC_RANGE = re.compile(
+    rf"(?<![\w.,]){_CC_RANGE_VALUE}\s*{_CC_UNIT}(?!\w)"
+    rf"|(?<!\w){_CC_UNIT}\s*[:=]?\s*{_CC_RANGE_VALUE}(?!\w|[.,]\d)"
 )
+_CC_PREFIX = re.compile(rf"(?<!\w){_CC_UNIT}\s*[:=]?\s*({_CC_VALUE})(?!\w|[.,]\d)")
+_CC_SUFFIX = re.compile(rf"(?<![\w.,])({_CC_VALUE})\s*{_CC_UNIT}(?!\w)")
+
+
+def _reported_cc(*fields: str) -> set[Decimal | None]:
+    """Read each field/line independently; a unit-first label owns its measurement."""
+    values: set[Decimal | None] = set()
+    for field in fields:
+        for line in _text(field).splitlines():
+            if _CC_RANGE.search(line):
+                values.add(None)
+            prefixes = list(_CC_PREFIX.finditer(line))
+            for match in prefixes:
+                number = match.group(1)
+                values.add(
+                    None if re.fullmatch(r"(?:19|20)[0-9]{2}", number) else _decimal_cc(number)
+                )
+            for match in _CC_SUFFIX.finditer(line):
+                # Unit-first labels take precedence over a preceding production year only.
+                # Other differing explicit numbers are ambiguous, not silently overwritten.
+                number = match.group(1)
+                if re.fullmatch(r"(?:19|20)[0-9]{2}", number):
+                    if not any(
+                        match.start() < p.end() and p.start() < match.end() for p in prefixes
+                    ):
+                        values.add(None)
+                else:
+                    values.add(_decimal_cc(number))
+    return values
 
 
 def _text(value: str) -> str:
@@ -130,8 +174,8 @@ def pg1_alias(value: object) -> bool:
 
 def confirmed_pg1_title(title: str, attributes: dict[str, Any], *, summary: str = "") -> bool:
     """Exact whole-bike title, independent vehicle evidence, no conflicting structured facts."""
-    title = _text(title)
-    if _PG1.search(title) is None or not _whole_bike_offer(title, _text(summary)):
+    title, summary = _text(title), _text(summary)
+    if _PG1.search(title) is None or not _whole_bike_offer(title, summary):
         return False
     brand, model = attributes.get("brand"), attributes.get("model")
     if not _missing(brand) and (not isinstance(brand, str) or _text(brand) != "yamaha"):
@@ -143,6 +187,13 @@ def confirmed_pg1_title(title: str, attributes: dict[str, Any], *, summary: str 
         return False
     if not (
         _YAMAHA.search(title)
+        or (
+            _SUMMARY_SUBJECT.search(summary)
+            and re.match(
+                rf"^\s*(?:(?:chính chủ\s+)?{_SALE}\s+)?(?:{_VEHICLE}\s+)?yamaha\s+pg[-_ ]?1(?!\w)",
+                summary,
+            )
+        )
         or (isinstance(brand, str) and _text(brand) == "yamaha")
         or pg1_alias(model)
     ):
@@ -196,10 +247,7 @@ def pg1_patch(listing: Listing) -> ListingPatch:
     if _missing(raw):
         # Never substitute the factory figure over explicit seller measurements, including
         # decimal cc. Two different measurements are ambiguous: leave the volume unknown.
-        text = _text(f"{listing.title}\n{listing.summary}")
-        values = {_decimal_cc(match) for match in _CC_TEXT.findall(text)}
-        if _CC_RANGE.search(text):
-            values.add(None)
+        values = _reported_cc(listing.title, listing.summary)
         if len(values) == 1 and (reported := next(iter(values))) is not None:
             patch["engine_cc"] = _round(reported)
             patch["engine_cc_source"] = TEXT_SOURCE

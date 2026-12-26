@@ -124,6 +124,134 @@ def test_confirmed_real_offer_shape_with_accessories_in_description_stays_matcha
     assert (ingested.attributes["model"], ingested.attributes["engine_cc"]) == ("pg_1", 114)
 
 
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Yamaha PG-1 2024 như mới",
+        "Yamaha PG-1 màu xám 2024",
+        "Xe Yamaha PG-1 đẹp",
+        "Cần bán xe PG-1 nâu",
+        "Yamaha PG-1 nâu 2024 odo 5000km",
+        "Yamaha PG-1 2024 chính chủ Nha Trang",
+        "Yamaha PG-1 2024 28tr",
+        "PG-1 2025 bstp",
+    ],
+)
+def test_ordinary_titles_with_explicit_whole_bike_summary(title: str) -> None:
+    summary = "Cần bán xe Yamaha PG-1 đời 2024, odo 3.000km, giấy tờ đầy đủ"
+    card = _card(title, summary=summary, attributes={})
+    fixed = pg1_patch(card).applied_to(card)
+    assert fixed.attributes["model"] == "pg_1"
+    assert fixed.attributes["engine_cc"] == 114
+    assert pg1_patch(fixed).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=title,
+        text=summary,
+        price_vnd=28_000_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    ingested = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert ingested.attributes["model"] == "pg_1"
+    assert ingested.attributes["engine_cc"] == 114
+
+
+@pytest.mark.parametrize(
+    ("title", "summary", "expected"),
+    [
+        ("Bán xe Yamaha PG-1 2024", "Phân khối: 113.7", 114),
+        ("Yamaha PG-1 chính chủ", "Xe đời 2024 phân khối 114", 114),
+        ("Bán xe Yamaha PG-1 2025", "Phân khối 150 độ", 150),
+        ("Bán xe Yamaha PG-1 2025", "CC: 114", 114),
+        ("Bán xe Yamaha PG-1 2025", "CC: 150.", 150),
+        ("Bán xe Yamaha PG-1 2025", "phân khối: 2024", None),
+        ("Bán xe Yamaha PG-1 2025", "Xe đời 2024 phân khối", None),
+        ("Bán xe Yamaha PG-1 2025", "phan khoi: 150", 150),
+        ("Bán xe Yamaha PG-1 2025", "Xe đời 2024 phan khoi 150", 150),
+        ("Bán xe Yamaha PG-1 2025", "Phân khối: 110-150", None),
+        ("Bán xe Yamaha PG-1 2025", "125cc / 150cc", None),
+        ("Bán xe Yamaha PG-1 2025", "125 cc 150 cc", None),
+    ],
+)
+def test_cc_label_owns_value_and_never_consumes_production_year(
+    title: str, summary: str, expected: int | None
+) -> None:
+    card = _card(title, summary=summary)
+    fixed = pg1_patch(card).applied_to(card)
+    assert fixed.attributes["model"] == "pg_1"
+    assert fixed.attributes.get("engine_cc") == expected
+    if expected is not None:
+        assert fixed.attributes["engine_cc_source"] == TEXT_SOURCE
+    assert pg1_patch(fixed).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=title,
+        text=summary,
+        price_vnd=28_000_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    ingested = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert ingested.attributes["model"] == "pg_1"
+    assert ingested.attributes.get("engine_cc") == expected
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Chỉ bán pô, không bán xe",
+        "Cho thuê, xe chính chủ, giấy tờ đầy đủ",
+        "Xe chính chủ, giấy tờ đầy đủ. Chỉ bán pô",
+    ],
+)
+def test_contradictory_sale_intent_overrides_positive_title(summary: str) -> None:
+    card = _card(TARGET_TITLE, summary=summary)
+    assert pg1_patch(card).is_empty
+    raw = RawItem(
+        source="chotot",
+        external_id="1",
+        url="https://www.chotot.com/1.htm",
+        title=TARGET_TITLE,
+        text=summary,
+        price_vnd=28_000_000,
+        posted_at=datetime.now(UTC),
+        raw={"motorbiketype": 2},
+    )
+    row = listing_from_ad(raw, city=CITY, category=Category.MOTORBIKE)
+    assert row.attributes.get("model") != "pg_1"
+    assert row.attributes.get("engine_cc_source") != SPEC_SOURCE
+
+
+# Chợ Tốt public seller-title shapes, with synthetic summaries paraphrasing vehicle facts.
+# URLs: .../136135344.htm, .../136396964.htm, .../136365553.htm, .../136071978.htm.
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        (
+            "Yamaha PG-1 Nâu Cát Xe Đẹp Chính Chủ BSTP Máy Zin",
+            "Yamaha PG1 nâu cát, chính chủ, odo 16000 km.",
+        ),
+        (
+            "Yamaha PG-1 2023 16.000km màu Be",
+            "Yamaha PG1 2023, giấy tờ đầy đủ, odo 16.000km.",
+        ),
+        (
+            "Yamaha PG-1 2024 900 km Xanh xám",
+            "Xe Yamaha PG1 2024, đã đi 900 km.",
+        ),
+        ("PG1 2025 odo 8k xe như mới", "PG1 2025 chính chủ, xe đẹp, giá 28tr5."),
+    ],
+)
+def test_public_seller_title_shapes(title: str, summary: str) -> None:
+    fixed = pg1_patch(_card(title, summary=summary)).attributes
+    assert fixed["model"] == "pg_1" and fixed["engine_cc"] == 114
+
+
 @pytest.mark.parametrize("title", ADVERSARIAL_TITLES)
 def test_adversarial_part_or_wanted_title_does_not_derive_facts(title: str) -> None:
     # A model-like description/registration claim must not rescue a non-whole-bike subject.
