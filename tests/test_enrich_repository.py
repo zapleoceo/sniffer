@@ -133,6 +133,23 @@ async def test_the_statement_that_goes_out_is_the_guarded_update_of_this_card() 
     assert compiled(session.statements[0]) == compiled(patch_statement(row, PATCH))
 
 
+async def test_pg1_update_is_attributes_only_and_guards_seller_summary_and_row() -> None:
+    session = FakeSession()
+    pg1 = ListingPatch(attributes={"model": "pg_1", "engine_cc": 114})
+    assert await repository(session).apply_pg1(card(41), pg1)
+    text, params = compiled(session.statements[0])
+    set_clause, where = text.split("SET", 1)[1].split("WHERE", 1)
+    assert "attributes=" in set_clause.replace(" ", "") and "price_amount" not in set_clause
+    assert "listings.summary IS NOT DISTINCT FROM" in where
+    assert "listings.title IS NOT DISTINCT FROM" in where
+    assert "listings.attributes IS NOT DISTINCT FROM" in where
+    assert "listings.source =" in where and "listings.is_active IS true" in where
+    assert "chotot" in params.values()
+    assert all(name not in text for name in ("subscriptions", "notifications", "outbox"))
+    with pytest.raises(ValueError, match="only update exact-model attributes"):
+        await repository(session).apply_pg1(card(41), PATCH)
+
+
 async def test_a_refusal_rolls_the_savepoint_back_and_is_not_swallowed() -> None:
     class Refused(Exception):
         pass

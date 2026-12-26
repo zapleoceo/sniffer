@@ -35,6 +35,7 @@ import structlog
 from sniffer.config import get_settings
 from sniffer.domain.listing_state import is_stale
 from sniffer.domain.passport import Category
+from sniffer.domain.pg1_facts import confirmed_pg1_title, pg1_alias, pg1_patch
 from sniffer.domain.records import Listing
 from sniffer.search.intake_rules import parse_query
 from sniffer.search.motorbike_models import BODY_SCOOTER
@@ -188,9 +189,19 @@ def listing_from_ad(item: RawItem, *, city: str, category: Category) -> Listing:
     posted = item.posted_at
     assert posted is not None
     text = f"{item.title}\n{item.text}".strip()
-    attributes: dict[str, Any] = dict(parse_query(text).attributes)
-    attributes.update(structured_facts(item.raw))
-    return Listing(
+    attributes: dict[str, Any] = dict(parse_query(text, infer_pg1_engine=False).attributes)
+    structured = structured_facts(item.raw)
+    attributes.update(structured)
+    # PG-1 catalog facts are grounded in the actual seller title, not incidental mentions
+    # in the description. Read decimal displacement without the query parser's integer suffix.
+    confirmed = category is Category.MOTORBIKE and confirmed_pg1_title(item.title, attributes)
+    if confirmed:
+        if "engine_cc" not in structured:
+            attributes.pop("engine_cc", None)
+            attributes.pop("engine_cc_dir", None)
+    elif pg1_alias(attributes.get("model")):
+        attributes.pop("model", None)
+    listing = Listing(
         raw_message_id=None,
         source=SOURCE_NAME,
         external_id=item.external_id,
@@ -211,6 +222,7 @@ def listing_from_ad(item: RawItem, *, city: str, category: Category) -> Listing:
         confidence=0.8,
         posted_at=posted,
     )
+    return pg1_patch(listing).applied_to(listing) if confirmed else listing
 
 
 def structured_facts(raw: dict[str, Any]) -> dict[str, Any]:

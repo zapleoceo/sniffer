@@ -290,7 +290,7 @@ _SCOOTER_RE = re.compile(r"\b(?:скутер\w*|scooters?|xe\s+(?:tay\s+)?ga)\b"
 _NOT_SCOOTER_RE = re.compile(r"\bне\s+(?:скутер\w*|scooters?|xe\s+(?:tay\s+)?ga)\b", re.IGNORECASE)
 
 
-def parse_query(text: str, *, default_city: str = "") -> Passport:
+def parse_query(text: str, *, default_city: str = "", infer_pg1_engine: bool = True) -> Passport:
     """Разбор без ввода-вывода: те же слова дают тот же паспорт всегда."""
     query = " ".join(text.split())[:MAX_QUERY_CHARS]
     intent = detect_intent(query)
@@ -343,7 +343,7 @@ def parse_query(text: str, *, default_city: str = "") -> Passport:
         # читала всегда (`listing_cc_values`), сторона клиента — нет; асимметрия
         # и была дефектом. У модели с объёмом в таблице (скутеры: «Lead — это
         # 110») ничего не меняется: там объём известен и прижатого числа нет.
-        if "engine_cc" not in attributes and model == "pg_1":
+        if infer_pg1_engine and "engine_cc" not in attributes and model == "pg_1":
             # The exact PG-1 model has 113.7 cc (rounded to the integer contract).
             # Other model families are not exact and must not supply a default.
             attributes["engine_cc"] = model_engine_cc(model)
