@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -50,7 +50,7 @@ SOURCE = Original(
     "Selling scooter in Nha Trang for 5000000 VND",
     NOW,
 )
-FACTS = {
+FACTS: dict[str, Any] = {
     "facts": {
         "city": "nha_trang",
         "category": "motorbike",
@@ -649,7 +649,7 @@ async def test_archive_chat_city_date_and_bad_quote_are_independent() -> None:
         text="Selling scooter, 500 USD",
         posted_at=NOW,
     )
-    extracted = {
+    extracted: dict[str, Any] = {
         "facts": {
             "city": None,
             "category": "motorbike",
@@ -674,7 +674,9 @@ async def test_archive_chat_city_date_and_bad_quote_are_independent() -> None:
     assert prompt["chat_city"] == "nha_trang" and prompt["posted_at"] == NOW.isoformat()
     assert prompt["today"] and prompt["text"] == source.text
     assert record.publishable and record.facts.city == "nha_trang"
-    assert record.facts.price_vnd is record.facts.brand is record.facts.engine_cc is None
+    assert record.facts.price_vnd is None
+    assert record.facts.brand is None
+    assert record.facts.engine_cc is None
     assert {e.field for e in record.evidence} == {"category", "deal_type", "active"}
     assert type(record).model_validate_json(record.model_dump_json()) == record
     # If model says another city, it needs an authentic quote. It cannot inherit
