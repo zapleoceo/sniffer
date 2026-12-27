@@ -140,7 +140,7 @@ class CollectionSourceRepository(Repository):
         statement = f"""
             WITH candidates AS (
                 SELECT r.chat_tg_id,r.msg_id,r.text,r.posted_at,r.ingested_at,
-                       c.username,r.origin_kind,r.origin_msg_id,
+                       c.username,c.city AS chat_city,r.origin_kind,r.origin_msg_id,
                        COALESCE(r.origin_username,oc.username) AS origin_username,
                        row_number() OVER (
                            PARTITION BY r.text_hash
@@ -158,7 +158,7 @@ class CollectionSourceRepository(Repository):
                 LEFT JOIN listings l ON l.raw_message_id=r.id AND l.is_active
                 WHERE {" AND ".join(clauses)}
             )
-            SELECT chat_tg_id,msg_id,text,posted_at,ingested_at,username,
+            SELECT chat_tg_id,msg_id,text,posted_at,ingested_at,username,chat_city,
                    origin_kind,origin_msg_id,origin_username
             FROM candidates
             WHERE duplicate_rank=1 AND origin_rank=1

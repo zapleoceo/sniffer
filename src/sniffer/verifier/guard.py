@@ -21,7 +21,8 @@ Samsung и колонка JBL — доска отдала свою катего�
 
 **Показываем только то, что написал продавец.** Модель возвращает не только
 число, но и `price_text` — точный фрагмент объявления. Мы проверяем, что он
-действительно есть в тексте, и лишь тогда используем: число идёт в
+действительно есть в тексте (пробелы и переносы нормализуем), и лишь тогда используем:
+код переводит исходную сумму с известным курсом в VND; число идёт в
 ранжирование, фрагмент — в карточку. Не сошлось — цены нет, как и раньше.
 Придуманная цена не может стать утверждением, показанным клиенту (spec-v2, 3.1).
 
@@ -35,7 +36,9 @@ Samsung и колонка JBL — доска отдала свою катего�
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import structlog
@@ -43,6 +46,8 @@ import structlog
 from sniffer.broker.client import BrokerClient, BrokerError
 from sniffer.broker.usage import current_prompt, default_usage_sink
 from sniffer.domain.passport import Category, Currency, Intent, Passport
+from sniffer.domain.price_numbers import currency_code
+from sniffer.domain.price_vocab import AMOUNT_RE
 from sniffer.search.housing_preferences import KEY as HOUSING_PREFERENCES_KEY
 
 # Словарь рынка — знание о том, как предмет называют люди. Охраннику он
@@ -95,7 +100,8 @@ class Verdict:
     reason: str = ""
     subject: str = "unknown"
     price_text: str = ""
-    price_vnd: int | None = None
+    price_amount: Decimal | None = None
+    price_currency: str = ""
 
 
 def guard_schema() -> dict[str, Any]:
@@ -123,13 +129,24 @@ def guard_schema() -> dict[str, Any]:
                         },
                         "keep": {"type": "boolean"},
                         "why": {"type": "string"},
-                        # Строкой, а не числом: провайдеры возвращают то `400`,
-                        # то `"400 000"`, и разобрать строку надёжнее, чем
-                        # спорить о типе (та же причина, что в intake).
-                        "price_vnd": {"type": "string"},
+                        # Строка в исходной валюте, без разделителей тысяч:
+                        # точная арифметика остаётся в Decimal на стороне кода.
+                        "price_amount": {"type": "string"},
+                        "price_currency": {
+                            "type": "string",
+                            "enum": ["", *[c.value for c in Currency]],
+                        },
                         "price_text": {"type": "string"},
                     },
-                    "required": ["n", "subject", "keep", "why", "price_vnd", "price_text"],
+                    "required": [
+                        "n",
+                        "subject",
+                        "keep",
+                        "why",
+                        "price_amount",
+                        "price_currency",
+                        "price_text",
+                    ],
                 },
             }
         },
@@ -175,7 +192,7 @@ async def screen(
     verdicts = _verdicts(payload, head)
     wanted = passport.category.value if passport.category else None
     kept = [
-        _apply(item, verdicts.get(number), wanted=wanted)
+        _apply(item, verdicts.get(number), wanted=wanted, usd_vnd=usd_vnd)
         for number, item in enumerate(head, start=1)
     ]
     ceiling = _ceiling_vnd(passport, usd_vnd)
@@ -240,7 +257,9 @@ def _affordable(item: RawItem, ceiling: int | None) -> bool:
     return item.price_vnd <= ceiling * PRICE_TOLERANCE
 
 
-def _apply(item: RawItem, verdict: Verdict | None, *, wanted: str | None) -> RawItem | None:
+def _apply(
+    item: RawItem, verdict: Verdict | None, *, wanted: str | None, usd_vnd: float | None
+) -> RawItem | None:
     """Вердикт на карточку. `None` — карточка не показывается.
 
     Молчание модели о карточке — не отказ: пропущенный номер в ответе означает,
@@ -250,16 +269,23 @@ def _apply(item: RawItem, verdict: Verdict | None, *, wanted: str | None) -> Raw
         return item
     if not verdict.keep or not _same_subject(verdict.subject, wanted):
         return None
-    if verdict.price_vnd is None or not verdict.price_text:
+    price_vnd = _price_vnd(verdict, usd_vnd)
+    if price_vnd is None or not verdict.price_text:
         return item
-    if verdict.price_text not in item.text:
+    if "".join(verdict.price_text.split()) not in "".join(item.text.split()):
         # Фрагмент, которого в объявлении нет, — придуманный. Молча выкидываем
         # цену, карточку оставляем: она могла быть верной и без цены.
         log.warning("guard.price_not_grounded", url=item.url, quoted=verdict.price_text[:60])
         return item
+    currencies = {
+        currency_code(match.group("cur") or match.group("pcur"))
+        for match in AMOUNT_RE.finditer(verdict.price_text)
+    } - {None}
+    if currencies and verdict.price_currency not in currencies:
+        return item
     if item.price_vnd is not None:
         return item
-    item.price_vnd = verdict.price_vnd
+    item.price_vnd = price_vnd
     if not item.price_raw.strip():
         item.price_raw = verdict.price_text
     return item
@@ -273,12 +299,14 @@ def _verdicts(payload: dict[str, Any], head: list[RawItem]) -> dict[int, Verdict
         number = _int(row.get("n"))
         if number is None or not 1 <= number <= len(head):
             continue
+        currency = str(row.get("price_currency", "")).strip().upper()
         parsed[number] = Verdict(
             keep=bool(row.get("keep", True)),
             reason=str(row.get("why", ""))[:120],
             subject=str(row.get("subject", "unknown")).strip().lower(),
             price_text=str(row.get("price_text", "")).strip(),
-            price_vnd=_price(row.get("price_vnd")),
+            price_amount=_price(row.get("price_amount"), currency),
+            price_currency=currency,
         )
     return parsed
 
@@ -290,15 +318,36 @@ def _int(value: object) -> int | None:
         return None
 
 
-def _price(value: object) -> int | None:
-    """Число из строки. Разделители у провайдеров любые, значение — донги."""
-    digits = "".join(char for char in str(value or "") if char.isdigit())
-    if not digits:
+def _price(value: object, currency: str) -> Decimal | None:
+    """Read an unconverted model amount; reject signs, exponent and ambiguous grouping."""
+    written = str(value or "").strip()
+    # In normalized amounts a single dot before three digits can also mean
+    # thousands. VND must be whole dong; USD allows cents, not grouped digits.
+    pattern = r"[0-9]+" if currency == Currency.VND else r"[0-9]+(?:\.[0-9]{1,2})?"
+    if len(written) > 24 or re.fullmatch(pattern, written) is None:
         return None
-    amount = int(digits)
-    if not 0 < amount <= MAX_PLAUSIBLE_VND:
+    try:
+        amount = Decimal(written)
+    except InvalidOperation:
+        return None
+    if not amount.is_finite() or not 0 < amount <= MAX_PLAUSIBLE_VND:
         return None
     return amount
+
+
+def _price_vnd(verdict: Verdict, usd_vnd: float | None) -> int | None:
+    """Convert only currencies with an actual code-side exchange rate."""
+    amount = verdict.price_amount
+    if amount is None:
+        return None
+    if verdict.price_currency == Currency.USD and usd_vnd is not None:
+        rate = Decimal(str(usd_vnd))
+        if not rate.is_finite() or rate <= 0:
+            return None
+        amount *= rate
+    elif verdict.price_currency != Currency.VND:
+        return None
+    return int(amount) if 1 <= amount <= MAX_PLAUSIBLE_VND else None
 
 
 def _prompt(passport: Passport, items: list[RawItem], usd_vnd: float | None) -> str:
@@ -321,7 +370,10 @@ def _prompt(passport: Passport, items: list[RawItem], usd_vnd: float | None) -> 
         "",
         "price_text — точный фрагмент объявления с ценой, слово в слово,",
         "или пустая строка, если цены в тексте нет. Не пересказывай.",
-        "price_vnd — та же сумма в донгах цифрами.",
+        "price_amount — сумма в исходной валюте цифрами, без разделителей тысяч;",
+        "VND — целое число, USD — до двух цифр после десятичной точки.",
+        "price_currency — VND, USD, EUR или RUB, пустая строка если неизвестно.",
+        "Не пересчитывай валюту: курс знает код, а не модель.",
         "why — до восьми слов, почему решил так.",
     ]
     return "\n".join(lines)

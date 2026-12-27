@@ -54,6 +54,7 @@ async def fetch_source(source: str, scope: CollectionScope, limit: int) -> list[
                 row["text"][:30000],
                 row["ingested_at"],
                 row["posted_at"],
+                chat_city=row.get("chat_city"),
             )
             for row in rows
         ]

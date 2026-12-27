@@ -7,9 +7,10 @@ import inspect
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -49,7 +50,7 @@ SOURCE = Original(
     "Selling scooter in Nha Trang for 5000000 VND",
     NOW,
 )
-FACTS = {
+FACTS: dict[str, Any] = {
     "facts": {
         "city": "nha_trang",
         "category": "motorbike",
@@ -247,7 +248,17 @@ async def test_archive_receives_usd_budget_as_live_vnd(
 
         async def archive(self, scope: dict[str, object], *, limit: int) -> list[object]:
             captured.update(scope)
-            return []
+            return [
+                {
+                    "chat_tg_id": 1,
+                    "msg_id": 2,
+                    "username": "group_name",
+                    "text": "Renting a room",
+                    "posted_at": NOW,
+                    "ingested_at": NOW,
+                    "chat_city": "nha_trang",
+                }
+            ]
 
     @asynccontextmanager
     async def sessions() -> AsyncIterator[AsyncSession]:
@@ -270,7 +281,8 @@ async def test_archive_receives_usd_budget_as_live_vnd(
             },
         }
     )
-    assert await collector_gateway.fetch_source("archive", scope, 6) == []
+    [original] = await collector_gateway.fetch_source("archive", scope, 6)
+    assert original.chat_city == "nha_trang" and original.posted_at == NOW
     assert captured["criteria"]["budget_min"] == 2_500_000  # type: ignore[index]
     assert captured["criteria"]["budget_currency"] == "VND"  # type: ignore[index]
 
@@ -314,6 +326,7 @@ async def test_archive_filters_a_dong_budget_by_the_stored_price() -> None:
     await CollectionSourceRepository(cast(AsyncSession, session)).archive(scope, limit=6)
 
     statement, params = session.execute.await_args.args
+    assert "c.city AS chat_city" in str(statement)
     assert "l.price_amount<=:budget_max" in str(statement)
     assert "price_usd_month" not in str(statement)
     assert params["budget_max"] == 13_000_000
@@ -612,19 +625,82 @@ async def test_extraction_cannot_substitute_identity_or_inherit_search_city() ->
     broker = SimpleNamespace(structured=AsyncMock(return_value=FACTS))
     assert await extract(SOURCE, broker) == FACTS
     args, kwargs = broker.structured.await_args
-    assert args == (SOURCE.text,)
+    prompt = json.loads(args[0])
+    assert prompt["text"] == SOURCE.text
+    assert prompt["chat_city"] is None and prompt["posted_at"] is None
+    assert prompt["today"]
     assert kwargs["capability"] == "chat:sales" and kwargs["max_tokens"] == 2048
     assert "scope" not in kwargs and "passport" not in kwargs
     assert observation(SOURCE, FACTS).external_id == SOURCE.external_id
     with pytest.raises(ValidationError):
         observation(SOURCE, {**FACTS, "url": "https://attacker.com/1"})
-    with pytest.raises(ValidationError):
-        observation(SOURCE, {**FACTS, "evidence": [{"field": "city", "quote": "Da Nang"}]})
+    invalid = observation(SOURCE, {**FACTS, "evidence": [{"field": "city", "quote": "Da Nang"}]})
+    assert not invalid.publishable and invalid.facts.city is None
     unknown = observation(SOURCE, {"facts": {}, "evidence": []})
     assert not unknown.publishable and unknown.facts.city is None
 
 
-async def test_stage_is_source_indexed_fenced_and_rejects_bad_evidence_before_write(
+async def test_archive_chat_city_date_and_bad_quote_are_independent() -> None:
+    source = replace(
+        SOURCE,
+        source="archive",
+        url="https://t.me/public_group/123",
+        chat_city="nha_trang",
+        text="Selling scooter, 500 USD",
+        posted_at=NOW,
+    )
+    extracted: dict[str, Any] = {
+        "facts": {
+            "city": None,
+            "category": "motorbike",
+            "deal_type": "sell",
+            "active": True,
+            "price_vnd": 13_000_000,
+            "brand": "Honda",
+            "engine_cc": 125,
+        },
+        "evidence": [
+            {"field": "category", "quote": "scooter"},
+            {"field": "deal_type", "quote": "Selling"},
+            {"field": "active", "quote": "Selling"},
+            {"field": "price_vnd", "quote": "500 USD"},
+            {"field": "brand", "quote": "Honda"},
+            {"field": "engine_cc", "quote": ""},
+        ],
+    }
+    broker = SimpleNamespace(structured=AsyncMock(return_value=extracted))
+    record = observation(source, await extract(source, broker))
+    prompt = json.loads(broker.structured.await_args.args[0])
+    assert prompt["chat_city"] == "nha_trang" and prompt["posted_at"] == NOW.isoformat()
+    assert prompt["today"] and prompt["text"] == source.text
+    assert record.publishable and record.facts.city == "nha_trang"
+    assert record.facts.price_vnd is None
+    assert record.facts.brand is None
+    assert record.facts.engine_cc is None
+    assert {e.field for e in record.evidence} == {"category", "deal_type", "active"}
+    assert type(record).model_validate_json(record.model_dump_json()) == record
+    # If model says another city, it needs an authentic quote. It cannot inherit
+    # a different location solely from the search or a hallucinated quotation.
+    extracted["facts"]["city"] = "da_nang"
+    assert observation(source, extracted).facts.city is None
+    extracted["evidence"].append({"field": "city", "quote": "Da Nang"})
+    assert (
+        observation(replace(source, text=source.text + " in Da Nang"), extracted).facts.city
+        == "da_nang"
+    )
+
+
+@pytest.mark.parametrize("value,quote", [(False, "sold"), (True, "Selling"), (None, "")])
+def test_active_is_tri_state(value: bool | None, quote: str) -> None:
+    source = replace(SOURCE, text="Selling scooter, sold" if value is False else "Selling scooter")
+    payload = {
+        "facts": {"active": value},
+        "evidence": [{"field": "active", "quote": quote}] if quote else [],
+    }
+    assert observation(source, payload).facts.active is value
+
+
+async def test_stage_is_source_indexed_fenced_and_isolates_bad_evidence(
     storage: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, sessions, _ = storage
@@ -641,12 +717,14 @@ async def test_stage_is_source_indexed_fenced_and_rejects_bad_evidence_before_wr
     with pytest.raises(ValidationError):
         await gateway.call(
             "catalog_stage",
-            {"index": 0, "extracted": {"facts": {"city": "da_nang"}, "evidence": []}},
+            {"index": 0, "extracted": {**FACTS, "url": "https://attacker.com/1"}},
         )
     repo.stage.assert_not_awaited()
-    result = await gateway.call("catalog_stage", {"index": 0, "extracted": FACTS})
+    with_bad_brand = {**FACTS, "facts": {**FACTS["facts"], "brand": "Honda"}}
+    result = await gateway.call("catalog_stage", {"index": 0, "extracted": with_bad_brand})
     assert result == {"observation_id": 20, "published": True}
     assert repo.stage.await_args.args[:2] == (11, "trusted")
+    assert repo.stage.await_args.args[2].facts.brand is None
     repo.publish.assert_awaited_once_with(11, "trusted", 20)
     with pytest.raises(ValueError):
         await gateway.call("catalog_stage", {"index": 0, "extracted": FACTS})

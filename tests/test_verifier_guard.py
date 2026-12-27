@@ -61,7 +61,8 @@ def verdict(number: int, **fields: Any) -> dict[str, Any]:
         "keep": True,
         "why": "",
         "subject": "motorbike",
-        "price_vnd": "",
+        "price_amount": "",
+        "price_currency": "VND",
         "price_text": "",
     }
     row.update(fields)
@@ -125,7 +126,9 @@ async def test_guard_budget_preserves_explanations_without_extra_calls(
 async def test_a_price_written_without_a_label_is_recovered() -> None:
     """«Штормовая скидка! 40 миллионов» — регексп такое не берёт, модель берёт."""
     items = [item(1, "Штормовая скидка! 40 миллионов) Кастомный байк")]
-    broker = FakeBroker({"verdicts": [verdict(1, price_vnd="40000000", price_text="40 миллионов")]})
+    broker = FakeBroker(
+        {"verdicts": [verdict(1, price_amount="40000000", price_text="40 миллионов")]}
+    )
 
     # Паспорт без бюджета: тест про добычу цены, а не про сравнение её с ним.
     (card,) = await screen(NO_BUDGET, items, broker=broker)  # type: ignore[arg-type]
@@ -142,7 +145,7 @@ async def test_an_invented_price_is_thrown_away_not_shown() -> None:
     """
     items = [item(1, "Продам байк, звоните")]
     broker = FakeBroker(
-        {"verdicts": [verdict(1, price_vnd="5000000", price_text="Цена: 5.000.000 VND")]}
+        {"verdicts": [verdict(1, price_amount="5000000", price_text="Цена: 5.000.000 VND")]}
     )
 
     (card,) = await screen(WANTED, items, broker=broker)  # type: ignore[arg-type]
@@ -154,7 +157,7 @@ async def test_our_own_price_is_never_overwritten() -> None:
     """Регексп взял цену по явной метке — это надёжнее догадки модели."""
     items = [item(1, "Цена: 7.000.000 VND", price_vnd=7_000_000, price_raw="Цена: 7.000.000 VND")]
     broker = FakeBroker(
-        {"verdicts": [verdict(1, price_vnd="9000000", price_text="Цена: 7.000.000 VND")]}
+        {"verdicts": [verdict(1, price_amount="9000000", price_text="Цена: 7.000.000 VND")]}
     )
 
     (card,) = await screen(WANTED, items, broker=broker)  # type: ignore[arg-type]
@@ -166,7 +169,7 @@ async def test_an_implausible_number_is_not_a_price() -> None:
     """Десять миллиардов донгов — это ошибка чтения, а не байк в Нячанге."""
     items = [item(1, "Продам байк 99999999999999")]
     broker = FakeBroker(
-        {"verdicts": [verdict(1, price_vnd="99999999999999", price_text="99999999999999")]}
+        {"verdicts": [verdict(1, price_amount="99999999999999", price_text="99999999999999")]}
     )
 
     (card,) = await screen(WANTED, items, broker=broker)  # type: ignore[arg-type]
@@ -334,7 +337,7 @@ async def test_a_listing_far_over_budget_is_dropped_by_arithmetic() -> None:
     """Ровно тот случай, с которого всё началось: 100 млн VND на бюджет 300 USD."""
     items = [item(1, "Honda CB400 Custom. Цена: 100 000 000 VND")]
     broker = FakeBroker(
-        {"verdicts": [verdict(1, price_vnd="100000000", price_text="Цена: 100 000 000 VND")]}
+        {"verdicts": [verdict(1, price_amount="100000000", price_text="Цена: 100 000 000 VND")]}
     )
 
     kept = await screen(WANTED, items, broker=broker)  # type: ignore[arg-type]
@@ -346,7 +349,7 @@ async def test_slightly_over_budget_still_reaches_the_client() -> None:
     """Чуть дороже клиент вправе увидеть и решить сам — как и в ранжировании."""
     items = [item(1, "Байк. Цена: 11 000 000 VND")]
     broker = FakeBroker(
-        {"verdicts": [verdict(1, price_vnd="11000000", price_text="Цена: 11 000 000 VND")]}
+        {"verdicts": [verdict(1, price_amount="11000000", price_text="Цена: 11 000 000 VND")]}
     )
 
     kept = await screen(WANTED, items, broker=broker)  # type: ignore[arg-type]
@@ -374,3 +377,33 @@ async def test_the_model_is_not_asked_to_compare_prices() -> None:
     await screen(WANTED, [item(1, "байк")], broker=broker)  # type: ignore[arg-type]
 
     assert "цену с бюджетом НЕ сравнивай" in broker.prompts[0]
+
+
+@pytest.mark.parametrize(
+    "currency,amount,quote,rate,expected",
+    [
+        ("USD", "400", "400 USD", 25_000.0, 10_000_000),
+        ("USD", "400.25", "400.25 USD", 25_000.0, 10_006_250),
+        ("USD", "1.500", "1.500 USD", 25_000.0, None),
+        ("USD", "1500", "1.500 USD", 25_000.0, 37_500_000),
+        ("VND", "400.000", "400.000 VND", 25_000.0, None),
+        ("VND", "400000", "400.000 VND", 25_000.0, 400_000),
+        ("VND", "400000.25", "400000.25 VND", 25_000.0, None),
+        ("USD", "400", "400 USD", None, None),
+        ("EUR", "400", "400 EUR", 25_000.0, None),
+        ("RUB", "400", "400 RUB", 25_000.0, None),
+        ("VND", "10000000", "400 USD", 25_000.0, None),
+        ("VND", "4000000", "4 000 000 VND", None, 4_000_000),
+    ],
+)
+async def test_price_currency_conversion_and_whitespace_grounding(
+    currency: str, amount: str, quote: str, rate: float | None, expected: int | None
+) -> None:
+    text = quote.replace(" ", "\n\t")
+    broker = FakeBroker(
+        {"verdicts": [verdict(1, price_amount=amount, price_currency=currency, price_text=quote)]}
+    )
+    [card] = await screen(NO_BUDGET, [item(1, text)], usd_vnd=rate, broker=broker)  # type: ignore[arg-type]
+    assert card.price_vnd == expected
+    assert card.price_raw == (quote if expected is not None else "")
+    assert "Не пересчитывай валюту" in broker.prompts[0]
