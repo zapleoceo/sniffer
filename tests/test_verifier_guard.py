@@ -383,6 +383,12 @@ async def test_the_model_is_not_asked_to_compare_prices() -> None:
     "currency,amount,quote,rate,expected",
     [
         ("USD", "400", "400 USD", 25_000.0, 10_000_000),
+        ("USD", "400.25", "400.25 USD", 25_000.0, 10_006_250),
+        ("USD", "1.500", "1.500 USD", 25_000.0, None),
+        ("USD", "1500", "1.500 USD", 25_000.0, 37_500_000),
+        ("VND", "400.000", "400.000 VND", 25_000.0, None),
+        ("VND", "400000", "400.000 VND", 25_000.0, 400_000),
+        ("VND", "400000.25", "400000.25 VND", 25_000.0, None),
         ("USD", "400", "400 USD", None, None),
         ("EUR", "400", "400 EUR", 25_000.0, None),
         ("RUB", "400", "400 RUB", 25_000.0, None),
@@ -399,4 +405,5 @@ async def test_price_currency_conversion_and_whitespace_grounding(
     )
     [card] = await screen(NO_BUDGET, [item(1, text)], usd_vnd=rate, broker=broker)  # type: ignore[arg-type]
     assert card.price_vnd == expected
+    assert card.price_raw == (quote if expected is not None else "")
     assert "Не пересчитывай валюту" in broker.prompts[0]

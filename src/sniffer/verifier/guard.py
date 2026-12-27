@@ -299,13 +299,14 @@ def _verdicts(payload: dict[str, Any], head: list[RawItem]) -> dict[int, Verdict
         number = _int(row.get("n"))
         if number is None or not 1 <= number <= len(head):
             continue
+        currency = str(row.get("price_currency", "")).strip().upper()
         parsed[number] = Verdict(
             keep=bool(row.get("keep", True)),
             reason=str(row.get("why", ""))[:120],
             subject=str(row.get("subject", "unknown")).strip().lower(),
             price_text=str(row.get("price_text", "")).strip(),
-            price_amount=_price(row.get("price_amount")),
-            price_currency=str(row.get("price_currency", "")).strip().upper(),
+            price_amount=_price(row.get("price_amount"), currency),
+            price_currency=currency,
         )
     return parsed
 
@@ -317,10 +318,13 @@ def _int(value: object) -> int | None:
         return None
 
 
-def _price(value: object) -> Decimal | None:
+def _price(value: object, currency: str) -> Decimal | None:
     """Read an unconverted model amount; reject signs, exponent and ambiguous grouping."""
     written = str(value or "").strip()
-    if len(written) > 24 or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", written) is None:
+    # In normalized amounts a single dot before three digits can also mean
+    # thousands. VND must be whole dong; USD allows cents, not grouped digits.
+    pattern = r"[0-9]+" if currency == Currency.VND else r"[0-9]+(?:\.[0-9]{1,2})?"
+    if len(written) > 24 or re.fullmatch(pattern, written) is None:
         return None
     try:
         amount = Decimal(written)
@@ -367,6 +371,7 @@ def _prompt(passport: Passport, items: list[RawItem], usd_vnd: float | None) -> 
         "price_text — точный фрагмент объявления с ценой, слово в слово,",
         "или пустая строка, если цены в тексте нет. Не пересказывай.",
         "price_amount — сумма в исходной валюте цифрами, без разделителей тысяч;",
+        "VND — целое число, USD — до двух цифр после десятичной точки.",
         "price_currency — VND, USD, EUR или RUB, пустая строка если неизвестно.",
         "Не пересчитывай валюту: курс знает код, а не модель.",
         "why — до восьми слов, почему решил так.",
