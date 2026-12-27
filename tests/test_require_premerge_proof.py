@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
+from email.message import Message
+from urllib.error import HTTPError
 
 import pytest
 
@@ -204,6 +207,7 @@ def test_failed_release_before_target_requires_manual_roll_forward(
         "GITHUB_SHA": TARGET,
         "GITHUB_REF": "refs/heads/master",
         "GITHUB_RUN_ID": "104",
+        "GITHUB_EVENT_NAME": "workflow_dispatch" if manual else "push",
         "PUSH_BASE": HEAD,
         "DEPLOYED_BASE": BASE,
     }.items():
@@ -216,3 +220,75 @@ def test_failed_release_before_target_requires_manual_roll_forward(
     monkeypatch.setattr(proof, "deployed_base", lambda *_: BASE)
     assert proof.main() == (0 if manual else 1)
     assert capsys.readouterr().out.strip() == (BASE if manual else "")
+
+
+@pytest.mark.parametrize(
+    ("known", "recovery", "requested", "expected"),
+    [
+        (BASE, True, "", BASE),
+        (BASE, True, BASE, BASE),
+        (BASE, True, HEAD, ValueError),
+        (None, True, HEAD, HEAD),
+        (None, True, "", None),
+        (None, False, HEAD, ValueError),
+        (None, True, HEAD[:10], ValueError),
+        (proof.DeployHistoryUnavailable("history capped"), True, HEAD, HEAD),
+        (HTTPError("https://api.github.com", 404, "gone", Message(), None), True, HEAD, HEAD),
+        (
+            HTTPError("https://api.github.com", 403, "denied", Message(), None),
+            True,
+            HEAD,
+            HTTPError,
+        ),
+        (ValueError("inconsistent response"), True, HEAD, ValueError),
+    ],
+)
+def test_recovery_base_cannot_override_a_known_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    known: str | BaseException | None,
+    recovery: bool,
+    requested: str,
+    expected: str | type[Exception] | None,
+) -> None:
+    def history(*_args: object) -> str | None:
+        if isinstance(known, BaseException):
+            raise known
+        return known
+
+    monkeypatch.setattr(proof, "deployed_base", history)
+    responses: dict[str, proof.Row] = {}
+    fetch = responses.__getitem__
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            proof.select_baseline(fetch, REPO, 104, recovery=recovery, requested=requested)
+    else:
+        assert (
+            proof.select_baseline(fetch, REPO, 104, recovery=recovery, requested=requested)
+            == expected
+        )
+
+
+def test_manual_fallback_rejects_a_sha_outside_target_history(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["require_premerge_proof.py", "baseline"])
+    for name, value in {
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_SHA": TARGET,
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_RUN_ID": "104",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "RECOVERY_BASE": BASE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(proof, "deployed_base", lambda *_: None)
+
+    def git(*args: str) -> str:
+        if args == ("rev-list", "--parents", "-1", "HEAD"):
+            return f"{TARGET} {HEAD}"
+        assert args == ("merge-base", "--is-ancestor", BASE, TARGET)
+        raise subprocess.CalledProcessError(1, "git merge-base")
+
+    monkeypatch.setattr(proof, "_git", git)
+    assert proof.main() == 1
+    assert capsys.readouterr().out == ""

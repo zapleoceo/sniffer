@@ -10,6 +10,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      recovery_base:
+        description: SHA последней подтверждённой выкладки, только если история Deploy недоступна
+        type: string
+        required: false
 
 # Два деплоя подряд не должны наезжать друг на друга. cancel-in-progress: false —
 # отменённый на середине деплой оставил бы сервер в промежуточном состоянии.
@@ -41,6 +46,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RECOVERY_BASE: ${{ inputs.recovery_base }}
         run: |
           set -euo pipefail
           base="$(python3 scripts/require_premerge_proof.py baseline)"
@@ -83,6 +89,7 @@ jobs:
     needs: docs-gate
     uses: ./.github/workflows/quality.yml
     with:
+      recovery: true
       deployed-base: ${{ needs.docs-gate.outputs.base }}
 
   # ── 3. Деплой ──────────────────────────────────────────────────────────────

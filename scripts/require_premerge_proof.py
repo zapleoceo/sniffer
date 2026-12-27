@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -20,6 +21,10 @@ WORKFLOW = ".github/workflows/quality.yml"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
 DEPLOY_JOB = "deploy на Hetzner"
 REQUIRED = {"ruff · mypy · pytest", "секретов в диффе нет"}
+
+
+class DeployHistoryUnavailable(RuntimeError):
+    """The retained API records do not establish the latest successful deployment."""
 
 
 def _git(*args: str) -> str:
@@ -123,7 +128,7 @@ def _deploy_runs(fetch: Fetch, repo: str, current_run: int) -> list[Row]:
                 key=lambda run: datetime.fromisoformat(run["updated_at"]),
                 reverse=True,
             )
-    raise ValueError("Incomplete deployment history")
+    raise DeployHistoryUnavailable("Incomplete deployment history")
 
 
 def _deploy_completion(fetch: Fetch, repo: str, run: Row) -> datetime | None:
@@ -165,6 +170,29 @@ def deployed_base(fetch: Fetch, repo: str, current_run: int) -> str | None:
         if latest is None or completed > latest:
             latest, base = completed, run["head_sha"]
     return base
+
+
+def select_baseline(
+    fetch: Fetch, repo: str, current_run: int, *, recovery: bool, requested: str
+) -> str | None:
+    if requested and (not recovery or not SHA.fullmatch(requested)):
+        raise ValueError("recovery_base requires a full SHA and a manual master recovery")
+    try:
+        known = deployed_base(fetch, repo, current_run)
+    except DeployHistoryUnavailable:
+        known = None
+    except HTTPError as error:
+        if error.code not in (404, 410):
+            raise
+        known = None
+    if known:
+        if requested and requested != known:
+            raise ValueError("recovery_base conflicts with the last successful deploy")
+        return known
+    if requested:
+        print("Using the operator-verified production SHA for manual recovery.", file=sys.stderr)
+        return requested
+    return None
 
 
 def verified_premerge(
@@ -223,7 +251,13 @@ def main() -> int:
         if target == os.environ["GITHUB_SHA"] and os.environ["GITHUB_REF"] == "refs/heads/master":
             repo = os.environ["GITHUB_REPOSITORY"]
             if sys.argv[1:] == ["baseline"]:
-                base = deployed_base(_fetch, repo, int(os.environ["GITHUB_RUN_ID"]))
+                base = select_baseline(
+                    _fetch,
+                    repo,
+                    int(os.environ["GITHUB_RUN_ID"]),
+                    recovery=os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+                    requested=os.environ.get("RECOVERY_BASE", "").strip(),
+                )
                 if base:
                     _git("merge-base", "--is-ancestor", base, target)
                     print(base)
@@ -238,9 +272,13 @@ def main() -> int:
                     print(f"Premerge CI {run}, attempt {attempt}, tree {tree}.")
                     return 0
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
-        print(f"Unable to verify premerge CI ({type(error).__name__}).", file=sys.stderr)
+        print(f"Unable to verify deploy evidence ({type(error).__name__}).", file=sys.stderr)
     if sys.argv[1:] == ["baseline"]:
-        print("No verified deployed baseline (or it is not an ancestor).", file=sys.stderr)
+        print(
+            "No verified deployed baseline (or it is not an ancestor). "
+            "If deployment history is unavailable, use verified recovery_base on manual master.",
+            file=sys.stderr,
+        )
     else:
         print(
             "Push does not have exact premerge CI from the last successful deployment. "
