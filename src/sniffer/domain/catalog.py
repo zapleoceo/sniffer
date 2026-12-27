@@ -84,6 +84,7 @@ class CatalogObservation(BaseModel):
     extractor_version: str = Field(min_length=1, max_length=100)
     facts: CatalogFacts
     evidence: tuple[Evidence, ...] = Field(max_length=12)
+    chat_city: str | None = None  # trusted archive chat metadata, never supplied by the model
 
     @model_validator(mode="after")
     def grounded(self) -> Self:
@@ -109,13 +110,18 @@ class CatalogObservation(BaseModel):
             if evidence.quote not in self.raw_text or getattr(self.facts, evidence.field) is None:
                 raise ValueError("ungrounded_evidence")
         known = {name for name, value in self.facts.model_dump().items() if value is not None}
+        if self.chat_city is not None:
+            if self.source != "archive" or self.chat_city not in {"nha_trang", "da_nang"}:
+                raise ValueError("invalid_chat_city")
+            if self.facts.city == self.chat_city and "city" not in fields:
+                known.discard("city")
         if known != fields:
             raise ValueError("every_fact_needs_evidence")
         return self
 
     @property
     def publishable(self) -> bool:
-        """Unknown location/type/activity remain in staging, never inferred from scope."""
+        """Unknown location/type/activity remain in staging, never inferred from search scope."""
         facts = self.facts
         return all(
             value is not None
