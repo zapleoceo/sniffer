@@ -3,13 +3,18 @@ name: deploy
 # Единственный путь кода на сервер. Ручных правок в /var/www/sniffer нет:
 # состояние сервера определяется репозиторием (CLAUDE.md, раздел CI/CD).
 #
-# master → docs-gate + quality → deploy.
-# Откат — `git revert` и обычный пуш, а не правка на сервере.
+# master → docs-gate + подтверждение premerge → deploy.
+# Ручное восстановление на master запускает полный quality.
 
 on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      recovery_base:
+        description: SHA последней подтверждённой выкладки, только если история Deploy недоступна
+        type: string
+        required: false
 
 # Два деплоя подряд не должны наезжать друг на друга. cancel-in-progress: false —
 # отменённый на середине деплой оставил бы сервер в промежуточном состоянии.
@@ -21,44 +26,80 @@ jobs:
   # ── 1. Документация ────────────────────────────────────────────────────────
   docs-gate:
     name: docs-gate
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      base: ${{ steps.baseline.outputs.base }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Найти последний успешный deploy
+        id: baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVERY_BASE: ${{ inputs.recovery_base }}
+        run: |
+          set -euo pipefail
+          base="$(python3 scripts/require_premerge_proof.py baseline)"
+          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
 
       - name: Код источников/верификатора/воронки менялся вместе с docs/
         shell: bash
+        env:
+          DEPLOYED_BASE: ${{ steps.baseline.outputs.base }}
         run: |
           set -euo pipefail
+          git merge-base --is-ancestor "$DEPLOYED_BASE" "$GITHUB_SHA"
+          bash scripts/ci_gate_docs.sh "$DEPLOYED_BASE" "$GITHUB_SHA"
 
-          if [ "${{ github.event_name }}" != "push" ]; then
-            echo "::notice::${{ github.event_name }} — диффа нет, гейт пропускаю"
-            exit 0
-          fi
+  premerge-proof:
+    name: Подтверждение полного premerge
+    if: github.event_name == 'push'
+    needs: docs-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Проверить дерево и квитанцию CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BASE: ${{ github.event.before }}
+          DEPLOYED_BASE: ${{ needs.docs-gate.outputs.base }}
+        run: python3 scripts/require_premerge_proof.py
 
-          BASE="${{ github.event.before }}"
-          HEAD="${{ github.sha }}"
-          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            BASE="$(git rev-parse "${HEAD}~1" 2>/dev/null || echo "$HEAD")"
-          fi
-
-          bash scripts/ci_gate_docs.sh "$BASE" "$HEAD"
-
-  # ── 2. Качество ────────────────────────────────────────────────────────────
-  # Тот же workflow, что крутится на ветках, — чтобы правила проверки жили в
-  # одном файле и не разъезжались между веткой и master.
   quality:
     name: quality
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    needs: docs-gate
     uses: ./.github/workflows/quality.yml
+    with:
+      recovery: true
+      deployed-base: ${{ needs.docs-gate.outputs.base }}
 
   # ── 3. Деплой ──────────────────────────────────────────────────────────────
   deploy:
     name: deploy на Hetzner
-    needs: [docs-gate, quality]
+    needs: [docs-gate, premerge-proof, quality]
+    if: >-
+      !cancelled() && needs.docs-gate.result == 'success' &&
+      ((github.event_name == 'push' && needs.premerge-proof.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.quality.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -73,6 +114,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Убедиться, что цель всё ещё head master
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r latest _ <<< "$(git ls-remote --exit-code origin refs/heads/master)"
+          test "$latest" = "$GITHUB_SHA"
 
       - name: Секреты заведены
         env:
