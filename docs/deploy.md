@@ -515,6 +515,10 @@ Pull request → `quality`, один прогон на коммит. Merge в `m
 `deploy`. Файлы: `.github/workflows/quality.yml`,
 `.github/workflows/deploy.yml`, `infra/deploy.sh`.
 
+После успешных тестов pull request `quality` публикует квитанцию
+`qa-checkout-<attempt>-<merge>-<base>-<head>-<tree>`. ОТК сверяет по ней
+попытку прогона, коммит, его родителей и дерево, проверенное в CI.
+
 ```
 push master
    ├── docs-gate   менялся src/sniffer/{sources,verifier,pipeline}/ — значит
