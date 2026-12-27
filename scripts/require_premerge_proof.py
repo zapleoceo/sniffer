@@ -17,6 +17,8 @@ Row = dict[str, Any]
 Fetch = Callable[[str], Any]
 SHA = re.compile("[0-9a-f]{40}")
 WORKFLOW = ".github/workflows/quality.yml"
+DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
+DEPLOY_JOB = "deploy на Hetzner"
 REQUIRED = {"ruff · mypy · pytest", "секретов в диффе нет"}
 
 
@@ -91,6 +93,80 @@ def _checked_jobs(listing: Row, merged_at: datetime) -> bool:
     )
 
 
+def _deploy_runs(fetch: Fetch, repo: str, current_run: int) -> list[Row]:
+    path = f"/repos/{repo}/actions/workflows/deploy.yml/runs"
+    runs: dict[int, Row] = {}
+    # The API caps filtered searches at 1,000 results. Reject a partial history.
+    total = None
+    for page in range(1, 11):
+        query = urlencode({"branch": "master", "per_page": 100, "page": page})
+        listing = fetch(f"{path}?{query}")
+        batch = listing["workflow_runs"]
+        count = listing["total_count"]
+        if (total is not None and total != count) or any(run["id"] in runs for run in batch):
+            raise ValueError("Deployment history changed while reading")
+        total = count
+        runs.update((run["id"], run) for run in batch)
+        if len(runs) == total:
+            return sorted(
+                (
+                    run
+                    for run in runs.values()
+                    if run["id"] != current_run
+                    and run["path"] == DEPLOY_WORKFLOW
+                    and run["event"] in ("push", "workflow_dispatch")
+                    and run["head_branch"] == "master"
+                    and run["repository"]["full_name"] == repo
+                    and (run.get("head_repository") or {}).get("full_name") == repo
+                    and SHA.fullmatch(run["head_sha"])
+                ),
+                key=lambda run: datetime.fromisoformat(run["updated_at"]),
+                reverse=True,
+            )
+    raise ValueError("Incomplete deployment history")
+
+
+def _deploy_completion(fetch: Fetch, repo: str, run: Row) -> datetime | None:
+    for attempt in range(run["run_attempt"], 0, -1):
+        path = f"/repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100"
+        listing = fetch(path)
+        jobs = listing["jobs"]
+        matches = [job for job in jobs if job["name"] == DEPLOY_JOB]
+        if listing["total_count"] != len(jobs) or len(matches) > 1:
+            raise ValueError("Ambiguous deploy job")
+        if not matches or matches[0]["conclusion"] != "success":
+            continue
+        job = matches[0]
+        if (
+            job["status"] != "completed"
+            or job["head_sha"] != run["head_sha"]
+            or job["run_id"] != run["id"]
+            or job["run_attempt"] != attempt
+        ):
+            raise ValueError("Deploy job did not match its workflow attempt")
+        return datetime.fromisoformat(job["completed_at"])
+    return None
+
+
+def deployed_base(fetch: Fetch, repo: str, current_run: int) -> str | None:
+    latest: datetime | None = None
+    base = None
+    for run in _deploy_runs(fetch, repo, current_run):
+        updated = datetime.fromisoformat(run["updated_at"])
+        if latest and updated < latest:
+            break
+        completed = _deploy_completion(fetch, repo, run)
+        if completed is None:
+            continue
+        if completed > updated:
+            raise ValueError("Deploy job is newer than its workflow run")
+        if completed == latest and base != run["head_sha"]:
+            raise ValueError("Successful deployments share a timestamp")
+        if latest is None or completed > latest:
+            latest, base = completed, run["head_sha"]
+    return base
+
+
 def verified_premerge(
     fetch: Fetch, repo: str, target: str, base: str, parents: list[str], tree: str
 ) -> tuple[int, int] | None:
@@ -145,20 +221,32 @@ def main() -> int:
     try:
         target, *parents = _git("rev-list", "--parents", "-1", "HEAD").split()
         if target == os.environ["GITHUB_SHA"] and os.environ["GITHUB_REF"] == "refs/heads/master":
-            tree = _git("rev-parse", "HEAD^{tree}")
-            repo, base = os.environ["GITHUB_REPOSITORY"], os.environ["PUSH_BASE"]
-            result = verified_premerge(_fetch, repo, target, base, parents, tree)
-            if result:
-                run, attempt = result
-                print(f"Premerge CI {run}, attempt {attempt}, tree {tree}.")
-                return 0
+            repo = os.environ["GITHUB_REPOSITORY"]
+            if sys.argv[1:] == ["baseline"]:
+                base = deployed_base(_fetch, repo, int(os.environ["GITHUB_RUN_ID"]))
+                if base:
+                    _git("merge-base", "--is-ancestor", base, target)
+                    print(base)
+                    return 0
+            elif not sys.argv[1:] and os.environ["DEPLOYED_BASE"] == os.environ["PUSH_BASE"]:
+                tree = _git("rev-parse", "HEAD^{tree}")
+                result = verified_premerge(
+                    _fetch, repo, target, os.environ["DEPLOYED_BASE"], parents, tree
+                )
+                if result:
+                    run, attempt = result
+                    print(f"Premerge CI {run}, attempt {attempt}, tree {tree}.")
+                    return 0
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Unable to verify premerge CI ({type(error).__name__}).", file=sys.stderr)
-    print(
-        "No exact successful premerge proof. Deployment stopped. "
-        "Use manual Deploy on master for authorized full recovery.",
-        file=sys.stderr,
-    )
+    if sys.argv[1:] == ["baseline"]:
+        print("No verified deployed baseline (or it is not an ancestor).", file=sys.stderr)
+    else:
+        print(
+            "Push does not have exact premerge CI from the last successful deployment. "
+            "Use manual Deploy on master for authorized full recovery.",
+            file=sys.stderr,
+        )
     return 1
 
 

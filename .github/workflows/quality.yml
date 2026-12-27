@@ -7,6 +7,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
+    inputs:
+      deployed-base:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -157,24 +161,15 @@ jobs:
       - name: Сканировать дифф
         shell: bash
         env:
-          BEFORE: ${{ github.event.before }}
+          DEPLOYED_BASE: ${{ inputs.deployed-base }}
         run: |
           set -euo pipefail
 
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             BASE="$(git rev-parse HEAD^1)"
-            HEAD="$GITHUB_SHA"
           else
-            BASE="$BEFORE"
-            HEAD="$GITHUB_SHA"
+            BASE="$DEPLOYED_BASE"
           fi
 
-          # Первый пуш в ветку и force-push дают пустой или несуществующий
-          # BASE — тогда сравниваем с родителем HEAD, иначе шаг падал бы на
-          # ровном месте.
-          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            BASE="$(git rev-parse "${HEAD}~1" 2>/dev/null || echo "$HEAD")"
-          fi
-
-          bash scripts/ci_gate_secrets.sh "$BASE" "$HEAD"
+          git merge-base --is-ancestor "$BASE" "$GITHUB_SHA"
+          bash scripts/ci_gate_secrets.sh "$BASE" "$GITHUB_SHA"

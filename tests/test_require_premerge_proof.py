@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from scripts import require_premerge_proof as proof
@@ -115,3 +117,102 @@ def test_verify_exact_premerge(case: str, expected: tuple[int, int] | None) -> N
     }
     result = proof.verified_premerge(responses.__getitem__, REPO, TARGET, base, parents, tree)
     assert result == expected
+
+
+@pytest.mark.parametrize(("case", "expected"), [("gap", BASE), ("retry", HEAD), ("none", None)])
+def test_production_baseline_uses_successful_job_attempt(case: str, expected: str | None) -> None:
+    repository = {"full_name": REPO}
+    seen: list[str] = []
+
+    def run(number: int, sha: str, stamp: str, **extra: object) -> proof.Row:
+        return {
+            "id": number,
+            "head_sha": sha,
+            "head_branch": "master",
+            "event": "push",
+            "path": proof.DEPLOY_WORKFLOW,
+            "repository": repository,
+            "head_repository": repository,
+            "run_attempt": 1,
+            "updated_at": stamp,
+            **extra,
+        }
+
+    def job(number: int, attempt: int, sha: str, stamp: str, status: str) -> proof.Row:
+        return {
+            "name": proof.DEPLOY_JOB,
+            "head_sha": sha,
+            "run_id": number,
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": status,
+            "completed_at": stamp,
+        }
+
+    base_at, failed_at, retry_at, recent = (
+        f"2026-12-27T11:{minutes}:00Z" for minutes in ("01", "05", "20", "30")
+    )
+    runs = [
+        run(104, TARGET, recent),
+        run(103, TREE, recent, event="workflow_dispatch", head_branch="dev"),
+        run(102, HEAD, retry_at, run_attempt=2),
+        run(101, TREE, failed_at),
+        run(100, BASE, base_at, run_attempt=2),
+    ]
+    if case == "none":
+        runs.pop()
+    if case == "retry":
+        runs.append(run(99, HEAD, recent, run_attempt=2))
+    jobs = {
+        (102, 2): job(102, 2, HEAD, retry_at, "failure"),
+        (102, 1): job(102, 1, HEAD, failed_at, "failure"),
+        (101, 1): job(101, 1, TREE, failed_at, "skipped"),
+        (100, 2): job(100, 2, BASE, base_at, "failure"),
+        (100, 1): job(100, 1, BASE, base_at, "success"),
+        (99, 2): job(99, 2, HEAD, recent, "success"),
+    }
+    responses = {
+        f"{API}/actions/workflows/deploy.yml/runs?branch=master&per_page=100&page=1": {
+            "total_count": len(runs),
+            "workflow_runs": runs,
+        },
+    } | {
+        f"{API}/actions/runs/{number}/attempts/{attempt}/jobs?per_page=100": {
+            "total_count": 1,
+            "jobs": [evidence],
+        }
+        for (number, attempt), evidence in jobs.items()
+    }
+
+    def fetch(path: str) -> proof.Row:
+        seen.append(path)
+        return responses[path]
+
+    assert proof.deployed_base(fetch, REPO, current_run=104) == expected
+    assert not any("/runs/104/" in path or "/runs/103/" in path for path in seen)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_failed_release_before_target_requires_manual_roll_forward(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], manual: bool
+) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["require_premerge_proof.py", *(["baseline"] if manual else [])]
+    )
+    for name, value in {
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_SHA": TARGET,
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_RUN_ID": "104",
+        "PUSH_BASE": HEAD,
+        "DEPLOYED_BASE": BASE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    git = {
+        ("rev-list", "--parents", "-1", "HEAD"): f"{TARGET} {HEAD}",
+        ("merge-base", "--is-ancestor", BASE, TARGET): "",
+    }
+    monkeypatch.setattr(proof, "_git", lambda *args: git[args])
+    monkeypatch.setattr(proof, "deployed_base", lambda *_: BASE)
+    assert proof.main() == (0 if manual else 1)
+    assert capsys.readouterr().out.strip() == (BASE if manual else "")
