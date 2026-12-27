@@ -511,22 +511,30 @@ git config core.hooksPath scripts/hooks
 
 ## 5. Как идёт деплой
 
-Pull request → `quality`, один прогон на коммит. Merge в `master` → `docs-gate` + `quality` →
-`deploy`. Файлы: `.github/workflows/quality.yml`,
-`.github/workflows/deploy.yml`, `infra/deploy.sh`.
+При открытии и обновлении PR идут проверка диффа и поиск секретов. Перевод PR из
+Draft в Ready запускает полный premerge: Ruff, mypy, PostgreSQL с миграциями,
+pytest и проверку секретов. После нового коммита или изменения базы переведите
+PR обратно в Draft и снова в Ready перед слиянием.
 
-После успешных тестов pull request `quality` публикует квитанцию
-`qa-checkout-<attempt>-<merge>-<base>-<head>-<tree>`. ОТК сверяет по ней
-попытку прогона, коммит, его родителей и дерево, проверенное в CI.
+После успешных тестов PR в `master` из этого репозитория `quality` публикует
+квитанцию `qa-checkout-<attempt>-<merge>-<base>-<head>-<tree>` для ОТК и выкладки.
+`scripts/require_premerge_proof.py` сверяет слитый PR, запуск `quality`, его
+текущую попытку, завершение всех полных проверок до слияния, родителей
+проверенного GitHub checkout и дерево выкладки. Обычный merge и squash
+допустимы при совпадении базы и дерева. Если `master` уже ушёл вперёд,
+предыдущий пуш остановится. Пуш нескольких коммитов или отсутствие квитанции
+требуют полного ручного recovery на `master` через GitHub Actions → deploy.
 
 ```
 push master
    ├── docs-gate   менялся src/sniffer/{sources,verifier,pipeline}/ — значит
    │               в диффе обязан быть и docs/*.md, иначе сборка красная
-   ├── quality     ruff check · ruff format --check · mypy · pytest
-   │               плюс проверка, что в дифф не попали .env, *.session, ключи
+   ├── premerge-proof  точная квитанция и успешный полный premerge
    └── deploy      только если оба зелёные
 ```
+
+Ручной recovery запускает полный `quality` на самом коммите `master`
+перед выкладкой. Серверные проверки выполняются в обоих маршрутах.
 
 `deploy` копирует `infra/deploy.sh` из деплоящегося коммита в `/tmp` на
 сервере и запускает его там. Именно из коммита, а не с диска сервера: иначе
@@ -696,14 +704,16 @@ docker stats --no-stream $(docker compose ps -q)
 
 ## 7. Откат
 
-**Штатный путь — `git revert` и обычный пуш.**
+**Штатный путь — `git revert` в отдельной ветке и PR.**
 
 ```bash
-git revert <sha> && git push
+git switch -c fix/revert origin/master
+git revert <sha>
+git push -u origin fix/revert
 ```
 
-Тот же конвейер прогонит quality и раскатает откат. Так состояние сервера
-остаётся равным состоянию репозитория.
+Переведите PR в Ready перед слиянием. Полный premerge проверит откат,
+а обычный deploy переиспользует его квитанцию.
 
 **Срочный путь**, когда ждать CI нельзя:
 

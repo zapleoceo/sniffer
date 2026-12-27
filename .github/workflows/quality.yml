@@ -1,25 +1,35 @@
 name: quality
 
-# Ворота качества из Definition of Done (CLAUDE.md): ruff, ruff format, mypy,
-# pytest. Красный quality означает, что задача не сделана, — деплой к нему
-# прицеплен через `needs`.
-#
-# На `master` этот файл сам по себе НЕ запускается: там его вызывает deploy.yml
-# как reusable workflow (`workflow_call`). Иначе на каждый merge в master
-# крутились бы два одинаковых прогона — один свой, второй внутри деплоя.
+# Обычные обновления PR проверяют дифф. Готовность к слиянию запускает
+# полный набор, который повторно используется при выкладке.
 
 on:
-  # Только pull_request: с push каждый коммит ветки с открытым PR проверялся дважды.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: quality-${{ github.workflow }}-${{ github.ref }}
+  group: quality-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'ready_for_review' && 'full' || 'quick' }}
   cancel-in-progress: true
 
 jobs:
+  quick:
+    name: Быстрая проверка PR
+    if: github.event_name == 'pull_request' && github.event.action != 'ready_for_review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: git diff --check HEAD^1 HEAD
+
   checks:
     name: ruff · mypy · pytest
+    if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -108,7 +118,7 @@ jobs:
         run: uv run pytest --cov --cov-report=term-missing
 
       - name: Квитанция проверенного checkout для ОТК
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'master' && github.event.pull_request.head.repo.full_name == github.repository
         id: qa_checkout
         shell: bash
         run: |
@@ -117,11 +127,14 @@ jobs:
           base=$(git rev-parse HEAD^1)
           head=$(git rev-parse HEAD^2)
           tree=$(git rev-parse 'HEAD^{tree}')
+          test "$head" = "$PR_HEAD"
           echo "name=qa-checkout-${GITHUB_RUN_ATTEMPT}-${merge}-${base}-${head}-${tree}" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$tree" > "$RUNNER_TEMP/qa-checkout-tree"
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
 
       - name: Опубликовать квитанцию ОТК
-        if: github.event_name == 'pull_request'
+        if: steps.qa_checkout.outputs.name != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.qa_checkout.outputs.name }}
@@ -143,15 +156,17 @@ jobs:
 
       - name: Сканировать дифф
         shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
 
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            BASE="$(git rev-parse HEAD^1)"
+            HEAD="$GITHUB_SHA"
           else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
+            BASE="$BEFORE"
+            HEAD="$GITHUB_SHA"
           fi
 
           # Первый пуш в ветку и force-push дают пустой или несуществующий

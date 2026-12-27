@@ -3,8 +3,8 @@ name: deploy
 # Единственный путь кода на сервер. Ручных правок в /var/www/sniffer нет:
 # состояние сервера определяется репозиторием (CLAUDE.md, раздел CI/CD).
 #
-# master → docs-gate + quality → deploy.
-# Откат — `git revert` и обычный пуш, а не правка на сервере.
+# master → docs-gate + подтверждение premerge → deploy.
+# Ручное восстановление на master запускает полный quality.
 
 on:
   push:
@@ -48,17 +48,39 @@ jobs:
 
           bash scripts/ci_gate_docs.sh "$BASE" "$HEAD"
 
-  # ── 2. Качество ────────────────────────────────────────────────────────────
-  # Тот же workflow, что крутится на ветках, — чтобы правила проверки жили в
-  # одном файле и не разъезжались между веткой и master.
+  premerge-proof:
+    name: Подтверждение полного premerge
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Проверить дерево и квитанцию CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: python3 scripts/require_premerge_proof.py
+
   quality:
     name: quality
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     uses: ./.github/workflows/quality.yml
 
   # ── 3. Деплой ──────────────────────────────────────────────────────────────
   deploy:
     name: deploy на Hetzner
-    needs: [docs-gate, quality]
+    needs: [docs-gate, premerge-proof, quality]
+    if: >-
+      !cancelled() && needs.docs-gate.result == 'success' &&
+      ((github.event_name == 'push' && needs.premerge-proof.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.quality.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
