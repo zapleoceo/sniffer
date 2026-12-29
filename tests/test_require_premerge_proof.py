@@ -1,4 +1,4 @@
-"""Deployment trusts the current full attempt on the exact merge tree."""
+"""Deployment trusts the green full run on the head of the merged pull request."""
 
 from __future__ import annotations
 
@@ -13,113 +13,65 @@ from scripts import require_premerge_proof as proof
 
 REPO = "zapleoceo/sniffer"
 API = f"/repos/{REPO}"
-BASE, HEAD, TREE, MERGE, TARGET = (digit * 40 for digit in "abcde")
-RUN = f"{API}/actions/runs/100"
-RUNS = f"{API}/actions/workflows/quality.yml/runs?event=pull_request&head_sha={HEAD}&per_page=100"
-JOBS = f"{RUN}/attempts/2/jobs?per_page=100"
-ARTIFACTS = f"{RUN}/artifacts?per_page=100"
-PULLS = f"{API}/commits/{TARGET}/pulls?per_page=100"
-CHECKOUT = f"{API}/git/commits/{MERGE}"
-MASTER = f"{API}/git/ref/heads/master"
+BASE, HEAD, TREE, TARGET, NEXT = (digit * 40 for digit in "abcde")
+REPOSITORY = {"full_name": REPO}
+
+
+def _verify(target: str, base: str, head: str, parents: list[str], **changed: object) -> int | None:
+    names = changed.pop("jobs", sorted(proof.REQUIRED))
+    assert isinstance(names, list)
+    run: proof.Row = {
+        "id": 100,
+        "path": proof.WORKFLOW,
+        "event": "pull_request",
+        "head_sha": head,
+        "head_repository": REPOSITORY,
+        "repository": REPOSITORY,
+        "status": "completed",
+        "conclusion": "success",
+        **changed,
+    }
+    pull = {
+        "head": {"sha": head, "repo": REPOSITORY},
+        "base": {"ref": "master", "repo": REPOSITORY},
+        "merge_commit_sha": target,
+        "state": "closed",
+        "merged_at": "2026-12-29T11:05:00Z",
+    }
+    runs = f"{API}/actions/workflows/quality.yml/runs"
+    responses: dict[str, object] = {
+        f"{API}/commits/{target}/pulls?per_page=100": [pull],
+        f"{runs}?event=pull_request&head_sha={head}&per_page=100": {"workflow_runs": [run]},
+        f"{API}/actions/runs/100/jobs?per_page=100": {
+            "jobs": [{"name": name, "conclusion": "success"} for name in names]
+        },
+    }
+    return proof.verified_premerge(responses.__getitem__, REPO, target, base, parents)
+
+
+def test_two_pull_requests_with_their_own_green_runs_land_one_after_another() -> None:
+    assert _verify(TARGET, BASE, HEAD, [BASE, HEAD]) == 100
+    # второй прогон сделан на BASE, до первого слияния
+    assert _verify(NEXT, TARGET, TREE, [TARGET, TREE]) == 100
+    assert _verify(NEXT, TARGET, TREE, [TARGET]) == 100  # squash
 
 
 @pytest.mark.parametrize(
-    ("case", "expected"),
+    "changed",
     [
-        ("merge", (100, 2)),
-        ("squash", (100, 2)),
-        ("advanced_base", None),
-        ("advanced_master", None),
-        ("different_tree", None),
-        ("checkout_parents", None),
-        ("missing_receipt", None),
-        ("wrong_attempt", None),
-        ("duplicate_receipt", None),
-        ("expired_receipt", None),
-        ("partial_quality", None),
-        ("late_quality", None),
-        ("wrong_workflow", None),
-        ("fork", None),
-        ("rerun", None),
+        {"conclusion": "failure"},
+        {"path": ".github/workflows/other.yml"},
+        {"head_repository": {"full_name": "fork/sniffer"}},
+        {"jobs": ["секретов в диффе нет"]},
     ],
+    ids=["red", "other-workflow", "fork", "draft-run"],
 )
-def test_verify_exact_premerge(case: str, expected: tuple[int, int] | None) -> None:
-    repository = {"full_name": REPO}
-    run = {
-        "id": 100,
-        "run_attempt": 2,
-        "path": proof.WORKFLOW,
-        "event": "pull_request",
-        "head_sha": HEAD,
-        "head_repository": repository,
-        "repository": repository,
-        "status": "completed",
-        "conclusion": "success",
-    }
-    jobs = [
-        {
-            "name": name,
-            "status": "completed",
-            "conclusion": "success",
-            "completed_at": "2026-12-27T11:00:00Z",
-        }
-        for name in ("ruff · mypy · pytest", "секретов в диффе нет")
-    ]
-    receipt: proof.Row = {
-        "name": f"qa-checkout-2-{MERGE}-{BASE}-{HEAD}-{TREE}",
-        "expired": False,
-    }
-    pull = {
-        "head": {"sha": HEAD, "repo": repository},
-        "base": {"ref": "master", "repo": repository},
-        "merge_commit_sha": TARGET,
-        "state": "closed",
-        "merged_at": "2026-12-27T11:05:00Z",
-    }
-    checkout: proof.Row = {"parents": [{"sha": BASE}, {"sha": HEAD}], "tree": {"sha": TREE}}
-    current = dict(run)
-    master = {"object": {"sha": TARGET}}
-    parents = [BASE, HEAD] if case != "squash" else [BASE]
-    base, tree = BASE, TREE
-    artifacts = [receipt]
-    if case == "advanced_base":
-        base = "f" * 40
-    if case == "advanced_master":
-        master["object"]["sha"] = "f" * 40
-    if case == "different_tree":
-        tree = "f" * 40
-    if case == "checkout_parents":
-        checkout["parents"] = [{"sha": HEAD}, {"sha": BASE}]
-    if case == "missing_receipt":
-        artifacts.clear()
-    if case == "wrong_attempt":
-        receipt["name"] = receipt["name"].replace("checkout-2", "checkout-1")
-    if case == "duplicate_receipt":
-        artifacts.append(dict(receipt))
-    if case == "expired_receipt":
-        receipt["expired"] = True
-    if case == "partial_quality":
-        jobs.pop()
-    if case == "late_quality":
-        jobs[0]["completed_at"] = "2026-12-27T11:06:00Z"
-    if case == "wrong_workflow":
-        run["path"] = ".github/workflows/other.yml"
-    if case == "fork":
-        run["head_repository"] = {"full_name": "fork/sniffer"}
-    if case == "rerun":
-        current["run_attempt"] = 3
+def test_a_merge_without_a_green_full_run_is_not_deployed(changed: dict[str, object]) -> None:
+    assert _verify(TARGET, BASE, HEAD, [BASE, HEAD], **changed) is None
 
-    responses = {
-        PULLS: [pull],
-        RUNS: {"total_count": 1, "workflow_runs": [run]},
-        ARTIFACTS: {"total_count": len(artifacts), "artifacts": artifacts},
-        JOBS: {"total_count": len(jobs), "jobs": jobs},
-        CHECKOUT: checkout,
-        RUN: current,
-        MASTER: master,
-    }
-    result = proof.verified_premerge(responses.__getitem__, REPO, TARGET, base, parents, tree)
-    assert result == expected
+
+def test_a_push_of_several_commits_is_not_deployed() -> None:
+    assert _verify(TARGET, BASE, HEAD, [TREE, HEAD]) is None
 
 
 @pytest.mark.parametrize(("case", "expected"), [("gap", BASE), ("retry", HEAD), ("none", None)])
@@ -195,21 +147,17 @@ def test_production_baseline_uses_successful_job_attempt(case: str, expected: st
     assert not any("/runs/104/" in path or "/runs/103/" in path for path in seen)
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_failed_release_before_target_requires_manual_roll_forward(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], manual: bool
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
+def test_the_baseline_is_the_last_successful_deploy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], event: str
 ) -> None:
-    monkeypatch.setattr(
-        sys, "argv", ["require_premerge_proof.py", *(["baseline"] if manual else [])]
-    )
+    monkeypatch.setattr(sys, "argv", ["require_premerge_proof.py", "baseline"])
     for name, value in {
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_SHA": TARGET,
         "GITHUB_REF": "refs/heads/master",
         "GITHUB_RUN_ID": "104",
-        "GITHUB_EVENT_NAME": "workflow_dispatch" if manual else "push",
-        "PUSH_BASE": HEAD,
-        "DEPLOYED_BASE": BASE,
+        "GITHUB_EVENT_NAME": event,
     }.items():
         monkeypatch.setenv(name, value)
     git = {
@@ -218,8 +166,8 @@ def test_failed_release_before_target_requires_manual_roll_forward(
     }
     monkeypatch.setattr(proof, "_git", lambda *args: git[args])
     monkeypatch.setattr(proof, "deployed_base", lambda *_: BASE)
-    assert proof.main() == (0 if manual else 1)
-    assert capsys.readouterr().out.strip() == (BASE if manual else "")
+    assert proof.main() == 0
+    assert capsys.readouterr().out.strip() == BASE
 
 
 @pytest.mark.parametrize(

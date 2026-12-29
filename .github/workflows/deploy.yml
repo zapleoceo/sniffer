@@ -3,7 +3,7 @@ name: deploy
 # Единственный путь кода на сервер. Ручных правок в /var/www/sniffer нет:
 # состояние сервера определяется репозиторием (CLAUDE.md, раздел CI/CD).
 #
-# master → docs-gate + подтверждение premerge → deploy.
+# master → docs-gate + зелёный полный прогон слитого PR → deploy.
 # Ручное восстановление на master запускает полный quality.
 
 on:
@@ -62,7 +62,7 @@ jobs:
           bash scripts/ci_gate_docs.sh "$DEPLOYED_BASE" "$GITHUB_SHA"
 
   premerge-proof:
-    name: Подтверждение полного premerge
+    name: Полный прогон слитого PR
     if: github.event_name == 'push'
     needs: docs-gate
     runs-on: ubuntu-latest
@@ -76,11 +76,10 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Проверить дерево и квитанцию CI
+      - name: У слитого PR зелёный полный прогон на его head
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BASE: ${{ github.event.before }}
-          DEPLOYED_BASE: ${{ needs.docs-gate.outputs.base }}
         run: python3 scripts/require_premerge_proof.py
 
   quality:
@@ -102,6 +101,9 @@ jobs:
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.quality.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
 
     env:
       SSH_HOST: ${{ secrets.SSH_HOST || '195.201.31.49' }}
@@ -114,13 +116,17 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Убедиться, что цель всё ещё head master
-        shell: bash
-        run: |
-          set -euo pipefail
-          read -r latest _ <<< "$(git ls-remote --exit-code origin refs/heads/master)"
-          test "$latest" = "$GITHUB_SHA"
+      # Новые слияния не мешают: их выложит следующий прогон. Останавливается только
+      # повтор старого прогона, который вернул бы прод назад.
+      - name: Цель не старше последней успешной выкладки
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVERY_BASE: ${{ inputs.recovery_base }}
+        run: python3 scripts/require_premerge_proof.py baseline
 
       - name: Секреты заведены
         env:
@@ -190,7 +196,8 @@ jobs:
 
           run_deploy() {
             ssh "${OPTS[@]}" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
-                "bash /tmp/sniffer-deploy.sh '$DEPLOY_PATH' '$GITHUB_SHA'" </dev/null
+                "bash /tmp/sniffer-deploy.sh '$DEPLOY_PATH' '$GITHUB_SHA'" </dev/null |
+                tee "$RUNNER_TEMP/deploy.log"
           }
 
           for attempt in 1 2 3; do
@@ -217,6 +224,27 @@ jobs:
 
           echo "::error::замок занят больше четырёх минут — деплой не прошёл"
           exit 15
+
+      - name: Назвать правку для отката
+        if: failure()
+        shell: bash
+        run: |
+          back="$(sed -n 's/^returned-sha: //p' "$RUNNER_TEMP/deploy.log" 2>/dev/null | tail -n 1)"
+          if [ -n "$back" ]; then
+            state="на прод возвращена версия ${back:0:12}"
+          else
+            state="возврата не было, смотрите журнал: выкладка могла не начаться или прод надо проверить"
+          fi
+          mainline=""
+          if git rev-parse -q --verify "$GITHUB_SHA^2" >/dev/null; then mainline="-m 1 "; fi
+          echo "::error::Выкладка $GITHUB_SHA не принята: $state"
+          {
+            echo "### Выкладка не принята: $state"
+            echo "Исправьте новым PR или отмените слияние через PR. Миграции базы назад не откатываются."
+            echo '```'
+            echo "git revert $mainline$GITHUB_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # always(): при упавшем деплое этот вывод нужнее всего.
       # Строки логов контейнеров сюда не попадают: репозиторий публичный (см. log_summary
