@@ -14,6 +14,7 @@
 #   15  деплой уже идёт (занят замок)
 #   20  на диске нет места — сборка отменена
 #   40  контейнеры не поднялись или перезапускаются по кругу
+# Сбой после смены кода возвращает прежнюю версию: строка `returned-sha: <sha>`.
 set -euo pipefail
 
 DEPLOY_PATH_DEFAULT=/var/www/sniffer
@@ -485,6 +486,105 @@ CATALOG_BILLING_GATE
 
 catalog_billing_gate
 
+# ── Проверки, общие для новой версии и для возврата прежней ─────────────────
+snapshot() {
+  local svc cid
+  for svc in $SERVICES; do
+    cid="$(docker compose ps -q "$svc" 2>/dev/null | head -n1 || true)"
+    if [ -z "$cid" ]; then echo "$svc missing 0"; continue; fi
+    echo "$svc $(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$cid")"
+  done
+}
+
+# Ставит FAIL=1, если контейнер не поднялся или падает по кругу.
+check_containers() {
+  local svc status restarts prev
+  SERVICES="$(docker compose $COMPOSE_PROFILE_ARGS config --services)"
+
+  BEFORE="$(snapshot)"
+  sleep "$SETTLE_S"
+  AFTER="$(snapshot)"
+
+  while read -r svc status restarts; do
+    [ -n "${svc:-}" ] || continue
+    prev="$(echo "$BEFORE" | awk -v s="$svc" '$1==s {print $3}')"
+    case "$status" in
+      running)
+        if [ -n "${prev:-}" ] && [ -n "${restarts:-}" ] && [ "$restarts" -gt "$prev" ]; then
+          echo "   $svc: перезапустился за время проверки ($prev → $restarts) — падает по кругу" >&2
+          FAIL=1
+        else
+          info "$svc: running"
+        fi
+        ;;
+      missing)  echo "   $svc: контейнера нет" >&2; FAIL=1 ;;
+      *)        echo "   $svc: $status" >&2; FAIL=1 ;;
+    esac
+  done <<< "$AFTER"
+
+  PG_CID="$(docker compose ps -q postgres 2>/dev/null | head -n1 || true)"
+  if [ -n "$PG_CID" ]; then
+    PG_HEALTH="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CID")"
+    info "postgres healthcheck: $PG_HEALTH"
+    if [ "$PG_HEALTH" = "unhealthy" ]; then FAIL=1; fi
+  fi
+}
+
+# Ставит FAIL=1, если интерфейс не отвечает.
+check_dashboard() {
+  DASHBOARD_URL="${DASHBOARD_URL:-http://127.0.0.1:8005/healthz}"
+  DASHBOARD_OK=0
+  for _ in $(seq 1 10); do
+    if HEALTH_BODY="$(curl -fsS --max-time 5 "$DASHBOARD_URL" 2>/dev/null)"; then
+      DASHBOARD_OK=1
+      break
+    fi
+    sleep 3
+  done
+  if [ "$DASHBOARD_OK" -eq 1 ]; then
+    info "интерфейс отвечает: ${HEALTH_BODY}"
+    # `missing` в ответе — это незаполненный .env, а не поломка сборки: процесс
+    # ждёт конфигурации и не падает. Деплой не роняем, но говорим об этом громко.
+    case "$HEALTH_BODY" in
+      *'"missing":[]'*|*'"missing": []'*) : ;;
+      *) echo "   ВНИМАНИЕ: интерфейс поднят, но не настроен — ${HEALTH_BODY}" >&2 ;;
+    esac
+  else
+    echo "   интерфейс не ответил на ${DASHBOARD_URL}" >&2
+    FAIL=1
+  fi
+}
+
+# ── Возврат прежней версии ──────────────────────────────────────────────────
+# Работает при любом сбое после смены кода. Вызывается из `if`, где `set -e` не
+# действует, поэтому каждый шаг сам говорит об отказе. Схема базы не трогается:
+# миграции идут только вперёд. Код выхода остаётся кодом исходного сбоя.
+APP_IMAGE=sniffer:local
+RETURN_SHA=""
+
+return_previous() {
+  log "возврат на $RETURN_SHA"
+  git checkout -q -f -B master "$RETURN_SHA" || return 1
+  docker tag "${APP_IMAGE%:*}:previous" "$APP_IMAGE" || return 1
+  docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans || return 1
+  FAIL=0
+  check_containers
+  check_dashboard
+  [ "$FAIL" -eq 0 ]
+}
+
+finish() {
+  local code=$?
+  if [ "$code" -eq 0 ] || [ -z "$RETURN_SHA" ]; then return; fi
+  if return_previous; then
+    echo "выкладка не принята (код $code), на проде прежняя версия"
+    echo "returned-sha: $RETURN_SHA"
+  else
+    echo "!! выкладка не принята (код $code), ВОЗВРАТ НА $RETURN_SHA НЕ УДАЛСЯ: проверьте сервер" >&2
+  fi
+}
+trap finish EXIT
+
 # ── 3. Код ──────────────────────────────────────────────────────────────────
 log "код"
 PREV_SHA="$(git rev-parse HEAD 2>/dev/null || echo '')"
@@ -495,6 +595,12 @@ if [ -n "$DIRT" ]; then
 fi
 
 git fetch --prune --quiet origin
+if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$(git rev-parse "$TARGET_REF^{commit}")" ] &&
+   docker tag "$APP_IMAGE" "${APP_IMAGE%:*}:previous" 2>/dev/null; then
+  RETURN_SHA="$PREV_SHA"
+else
+  info "прежней версии для возврата нет: коммит тот же или образа нет на машине"
+fi
 git reset -q --hard HEAD
 git checkout -q -B master "$TARGET_REF"
 NEW_SHA="$(git rev-parse HEAD)"
@@ -621,45 +727,8 @@ docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans
 
 # ── 6. Здоровье ─────────────────────────────────────────────────────────────
 log "здоровье (даю ${SETTLE_S}с на прогрев)"
-SERVICES="$(docker compose $COMPOSE_PROFILE_ARGS config --services)"
-
-snapshot() {
-  local svc cid
-  for svc in $SERVICES; do
-    cid="$(docker compose ps -q "$svc" 2>/dev/null | head -n1 || true)"
-    if [ -z "$cid" ]; then echo "$svc missing 0"; continue; fi
-    echo "$svc $(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$cid")"
-  done
-}
-
-BEFORE="$(snapshot)"
-sleep "$SETTLE_S"
-AFTER="$(snapshot)"
-
 FAIL=0
-while read -r svc status restarts; do
-  [ -n "${svc:-}" ] || continue
-  prev="$(echo "$BEFORE" | awk -v s="$svc" '$1==s {print $3}')"
-  case "$status" in
-    running)
-      if [ -n "${prev:-}" ] && [ -n "${restarts:-}" ] && [ "$restarts" -gt "$prev" ]; then
-        echo "   $svc: перезапустился за время проверки ($prev → $restarts) — падает по кругу" >&2
-        FAIL=1
-      else
-        info "$svc: running"
-      fi
-      ;;
-    missing)  echo "   $svc: контейнера нет" >&2; FAIL=1 ;;
-    *)        echo "   $svc: $status" >&2; FAIL=1 ;;
-  esac
-done <<< "$AFTER"
-
-PG_CID="$(docker compose ps -q postgres 2>/dev/null | head -n1 || true)"
-if [ -n "$PG_CID" ]; then
-  PG_HEALTH="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CID")"
-  info "postgres healthcheck: $PG_HEALTH"
-  if [ "$PG_HEALTH" = "unhealthy" ]; then FAIL=1; fi
-fi
+check_containers
 
 # ── 6.5 Функциональная проверка ──────────────────────────────────────────────
 # Контейнер в состоянии running ещё ничего не доказывает: процесс может стоять,
@@ -716,27 +785,7 @@ fi
 #    доказывает: uvicorn мог не подняться, а порт мог не опубликоваться.
 #    Спрашиваем /healthz на loopback — снаружи порт закрыт, снаружи ходит nginx.
 #    Пробуем до 10 раз: процесс мог ещё догружать зависимости.
-DASHBOARD_URL="${DASHBOARD_URL:-http://127.0.0.1:8005/healthz}"
-DASHBOARD_OK=0
-for _ in $(seq 1 10); do
-  if HEALTH_BODY="$(curl -fsS --max-time 5 "$DASHBOARD_URL" 2>/dev/null)"; then
-    DASHBOARD_OK=1
-    break
-  fi
-  sleep 3
-done
-if [ "$DASHBOARD_OK" -eq 1 ]; then
-  info "интерфейс отвечает: ${HEALTH_BODY}"
-  # `missing` в ответе — это незаполненный .env, а не поломка сборки: процесс
-  # ждёт конфигурации и не падает. Деплой не роняем, но говорим об этом громко.
-  case "$HEALTH_BODY" in
-    *'"missing":[]'*|*'"missing": []'*) : ;;
-    *) echo "   ВНИМАНИЕ: интерфейс поднят, но не настроен — ${HEALTH_BODY}" >&2 ;;
-  esac
-else
-  echo "   интерфейс не ответил на ${DASHBOARD_URL}" >&2
-  FAIL=1
-fi
+check_dashboard
 
 if [ "$FAIL" -ne 0 ]; then
   echo >&2
@@ -744,9 +793,11 @@ if [ "$FAIL" -ne 0 ]; then
   exit 40
 fi
 log "проверка пройдена: деплой успешен"
+RETURN_SHA=""
 
 # ── 7. Уборка ───────────────────────────────────────────────────────────────
 log "уборка"
+docker image rm "${APP_IMAGE%:*}:previous" >/dev/null 2>&1 || true
 docker image prune -f 2>&1 | tail -n1 | sed 's/^/   /' || true
 docker builder prune -f --filter until=168h 2>&1 | tail -n1 | sed 's/^/   /' || true
 

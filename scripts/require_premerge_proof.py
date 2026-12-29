@@ -1,4 +1,4 @@
-"""Require the Sniffer quality receipt for the exact tree being deployed."""
+"""Require a green full quality run on the head of the merged pull request."""
 
 from __future__ import annotations
 
@@ -72,30 +72,9 @@ def _own_run(run: Row, repo: str, head: str) -> bool:
     )
 
 
-def _checked_merge(artifacts: Row, attempt: int, base: str, head: str, tree: str) -> str:
-    rows = artifacts["artifacts"]
-    prefix = f"qa-checkout-{attempt}-"
-    receipts = [row for row in rows if row["name"].startswith(prefix)]
-    if artifacts["total_count"] != len(rows) or len(receipts) != 1:
-        return ""
-    name, expired = receipts[0]["name"], receipts[0]["expired"]
-    match = re.fullmatch(rf"{prefix}([0-9a-f]{{40}})-{base}-{head}-{tree}", name)
-    return match[1] if match and expired is False else ""
-
-
-def _checked_jobs(listing: Row, merged_at: datetime) -> bool:
-    jobs = listing["jobs"]
-    by_name = {job["name"]: job for job in jobs}
-    return (
-        listing["total_count"] == len(jobs) == len(by_name)
-        and REQUIRED <= by_name.keys()
-        and all(
-            by_name[name]["status"] == "completed"
-            and by_name[name]["conclusion"] == "success"
-            and datetime.fromisoformat(by_name[name]["completed_at"]) < merged_at
-            for name in REQUIRED
-        )
-    )
+def _checked_jobs(listing: Row) -> bool:
+    passed = {job["name"] for job in listing["jobs"] if job["conclusion"] == "success"}
+    return passed >= REQUIRED
 
 
 def _deploy_runs(fetch: Fetch, repo: str, current_run: int) -> list[Row]:
@@ -196,13 +175,9 @@ def select_baseline(
 
 
 def verified_premerge(
-    fetch: Fetch, repo: str, target: str, base: str, parents: list[str], tree: str
-) -> tuple[int, int] | None:
-    if (
-        len(parents) not in (1, 2)
-        or parents[0] != base
-        or not all(SHA.fullmatch(value) for value in (target, tree, *parents))
-    ):
+    fetch: Fetch, repo: str, target: str, base: str, parents: list[str]
+) -> int | None:
+    if len(parents) not in (1, 2) or parents[0] != base:
         return None
 
     api = f"/repos/{repo}"
@@ -210,38 +185,11 @@ def verified_premerge(
     if pull is None:
         return None
     head = pull["head"]["sha"]
-    merged_at = datetime.fromisoformat(pull["merged_at"])
     query = urlencode({"event": "pull_request", "head_sha": head, "per_page": 100})
-    result = fetch(f"{api}/actions/workflows/quality.yml/runs?{query}")
-    runs = result["workflow_runs"]
-    if result["total_count"] != len(runs):
-        return None
-
-    for run in runs:
-        number, attempt = run["id"], run["run_attempt"]
-        if not _own_run(run, repo, head) or not all(
-            type(value) is int and value > 0 for value in (number, attempt)
-        ):
-            continue
-        path = f"{api}/actions/runs/{number}"
-        merge = _checked_merge(fetch(f"{path}/artifacts?per_page=100"), attempt, base, head, tree)
-        if not merge or not _checked_jobs(
-            fetch(f"{path}/attempts/{attempt}/jobs?per_page=100"), merged_at
-        ):
-            continue
-        commit = fetch(f"{api}/git/commits/{merge}")
-        if [parent["sha"] for parent in commit["parents"]] != [base, head]:
-            continue
-        if commit["tree"]["sha"] != tree:
-            continue
-        current = fetch(path)
-        if (
-            current["id"] == number
-            and current["run_attempt"] == attempt
-            and _own_run(current, repo, head)
-            and fetch(f"{api}/git/ref/heads/master")["object"]["sha"] == target
-        ):
-            return number, attempt
+    for run in fetch(f"{api}/actions/workflows/quality.yml/runs?{query}")["workflow_runs"]:
+        jobs = f"{api}/actions/runs/{run['id']}/jobs?per_page=100"
+        if _own_run(run, repo, head) and _checked_jobs(fetch(jobs)):
+            return int(run["id"])
     return None
 
 
@@ -262,14 +210,10 @@ def main() -> int:
                     _git("merge-base", "--is-ancestor", base, target)
                     print(base)
                     return 0
-            elif not sys.argv[1:] and os.environ["DEPLOYED_BASE"] == os.environ["PUSH_BASE"]:
-                tree = _git("rev-parse", "HEAD^{tree}")
-                result = verified_premerge(
-                    _fetch, repo, target, os.environ["DEPLOYED_BASE"], parents, tree
-                )
-                if result:
-                    run, attempt = result
-                    print(f"Premerge CI {run}, attempt {attempt}, tree {tree}.")
+            elif not sys.argv[1:]:
+                run = verified_premerge(_fetch, repo, target, os.environ["PUSH_BASE"], parents)
+                if run:
+                    print(f"Full CI {run} passed on the head of the merged pull request.")
                     return 0
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Unable to verify deploy evidence ({type(error).__name__}).", file=sys.stderr)
@@ -281,7 +225,7 @@ def main() -> int:
         )
     else:
         print(
-            "Push does not have exact premerge CI from the last successful deployment. "
+            "The merged pull request has no green full CI on its own head. "
             "Use manual Deploy on master for authorized full recovery.",
             file=sys.stderr,
         )

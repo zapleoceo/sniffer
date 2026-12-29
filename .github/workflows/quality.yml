@@ -1,7 +1,7 @@
 name: quality
 
-# Обычные обновления PR проверяют дифф. Готовность к слиянию запускает
-# полный набор, который повторно используется при выкладке.
+# Черновик PR проверяет дифф. Каждый push в готовый PR запускает полный набор,
+# по нему выкладка и принимает слитый PR.
 
 on:
   pull_request:
@@ -19,13 +19,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: quality-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'ready_for_review' && 'full' || 'quick' }}
+  group: quality-${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.draft && 'quick' || 'full' }}
   cancel-in-progress: true
 
 jobs:
   quick:
     name: Быстрая проверка PR
-    if: inputs.recovery != true && github.event_name == 'pull_request' && github.event.action != 'ready_for_review'
+    if: inputs.recovery != true && github.event_name == 'pull_request' && github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -36,7 +36,7 @@ jobs:
 
   checks:
     name: ruff · mypy · pytest
-    if: inputs.recovery == true || (github.event_name == 'pull_request' && github.event.action == 'ready_for_review')
+    if: inputs.recovery == true || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
