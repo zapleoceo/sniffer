@@ -139,3 +139,20 @@ def test_a_failed_return_is_said_aloud(tmp_path: Path) -> None:
     assert done.returncode == 40, done.stdout + done.stderr
     assert "НЕ УДАЛСЯ" in done.stderr
     assert "returned-sha:" not in done.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("warn", ["0", "101"])
+def test_the_shared_cache_cleanup_runs_before_the_build_and_after_the_deploy(
+    tmp_path: Path, warn: str
+) -> None:
+    server = Server(tmp_path)
+    cleanup = tmp_path / "cleanup.sh"
+    cleanup.write_bytes(b'echo "cleanup $MIN_FREE_GB $BROKER_LOCK_WAIT_S" >> "$CALLS"\nexit 1\n')
+    done = server.deploy(server.new, DISK_WARN_PCT=warn, SHARED_CLEANUP=cleanup.as_posix())
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = server.calls.read_text(encoding="utf-8").splitlines()
+    build = next(i for i, call in enumerate(calls) if "compose build" in call)
+    assert calls[:build].count("cleanup 12 180") == (warn == "0")
+    assert calls[build:].count("cleanup 12 180") == 1
+    assert not [call for call in calls if "builder prune" in call]

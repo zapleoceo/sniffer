@@ -396,18 +396,27 @@ disk_worst() {
   if [ "${a:-0}" -ge "${b:-0}" ]; then echo "${a:-0}"; else echo "${b:-0}"; fi
 }
 
+# Кэш сборки на машине общий, и чистит его общий скрипт Веры: старше 2 часов, при нехватке
+# старше 20 минут, 4 ГБ остаются, под замками Веры и Брокера. 12 ГБ свободного места — это
+# примерно 83% занятого на диске 75 ГБ, то есть запас до порога отмены.
+SHARED_CLEANUP="${SHARED_CLEANUP:-/var/www/vera3/infra/deploy_cleanup.sh}"
+clean_build_cache() {
+  MIN_FREE_GB=12 BROKER_LOCK_WAIT_S=180 bash "$SHARED_CLEANUP" 2>&1 | sed 's/^/   /' ||
+    info "кэш сборки не чищен"
+}
+
 log "диск"
 df -h "$DEPLOY_PATH" | sed 's/^/   /'
 USED="$(disk_worst)"
 info "занято: ${USED}% (порог отмены ${DISK_LIMIT_PCT}%)"
 
 if [ "$USED" -ge "$DISK_WARN_PCT" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
-  info "выше ${DISK_WARN_PCT}% — освобождаю висячие образы и старый build-cache"
-  # Висячие (untagged) образы и кэш старше недели. Образы, на которые
+  info "выше ${DISK_WARN_PCT}% — освобождаю висячие образы и кэш сборки"
+  # Висячие (untagged) образы. Образы, на которые
   # ссылается хоть один контейнер — включая контейнеры Веры и Степана, —
   # docker не трогает, поэтому чужие стеки этим не задеваются.
   docker image prune -f >/dev/null 2>&1 || true
-  docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+  clean_build_cache
   USED="$(disk_worst)"
   info "после очистки: ${USED}%"
 fi
@@ -799,7 +808,7 @@ RETURN_SHA=""
 log "уборка"
 docker image rm "${APP_IMAGE%:*}:previous" >/dev/null 2>&1 || true
 docker image prune -f 2>&1 | tail -n1 | sed 's/^/   /' || true
-docker builder prune -f --filter until=168h 2>&1 | tail -n1 | sed 's/^/   /' || true
+clean_build_cache
 
 # ── 8. Статус ───────────────────────────────────────────────────────────────
 log "статус"
