@@ -187,3 +187,35 @@ def test_the_log_summary_prints_counts_and_never_a_log_line(tmp_path: Path) -> N
     assert "join.failed=1" in done.stdout
     assert "ошибок 3" in done.stdout
     assert "joined" not in done.stdout, "название события, не похожее на идентификатор"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="нужен bash")
+@pytest.mark.parametrize(
+    ("code", "outside"),
+    [
+        ("10", True),
+        ("15", True),
+        ("20", True),
+        ("41", True),
+        ("255", True),
+        ("", True),
+        ("1", False),
+        ("40", False),
+    ],
+)
+def test_only_a_broken_change_is_named_for_revert(tmp_path: Path, code: str, outside: bool) -> None:
+    text = WORKFLOW.read_text(encoding="utf-8").split("- name: Назвать правку для отката\n", 1)[1]
+    block = text.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    script = "".join(line[10:] + "\n" for line in block.splitlines())
+    bash = shutil.which("bash")
+    assert bash is not None
+    env = os.environ | {
+        "CODE": code,
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_OUTPUT": "output",
+        "GITHUB_STEP_SUMMARY": "summary",
+        "RUNNER_TEMP": ".",
+    }
+    subprocess.run([bash, "-ec", script], cwd=tmp_path, env=env, check=True, timeout=30)  # noqa: S603
+    assert ("git revert" not in (tmp_path / "summary").read_text(encoding="utf-8")) is outside
+    assert (tmp_path / "output").exists() is outside

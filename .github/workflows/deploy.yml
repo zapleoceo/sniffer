@@ -177,6 +177,7 @@ jobs:
           chmod 600 ~/.ssh/known_hosts
 
       - name: Деплой (диск → git → сборка → up -d)
+        id: release
         shell: bash
         run: |
           set -euo pipefail
@@ -203,6 +204,7 @@ jobs:
           for attempt in 1 2 3; do
             rc=0
             run_deploy || rc=$?
+            echo "code=$rc" >> "$GITHUB_OUTPUT"
             if [ "$rc" -eq 0 ]; then exit 0; fi
 
             # 15 — «замок занят», то есть на сервере идёт ручной или
@@ -226,9 +228,31 @@ jobs:
           exit 15
 
       - name: Назвать правку для отката
+        id: failed
         if: failure()
         shell: bash
+        env:
+          CODE: ${{ steps.release.outputs.code }}
         run: |
+          # Коды из infra/deploy.sh, при которых правка ни при чём (docs/deploy.md, раздел 7).
+          outside=""
+          case "$CODE" in
+            10) outside="сервер не готов: нет каталога, .env или docker";;
+            15) outside="на сервере идёт другая выкладка";;
+            20) outside="мало места на диске";;
+            41) outside="есть незавершённые платные подписки или их состояние не проверено";;
+            255) outside="нет связи с сервером";;
+            "") outside="до сервера дело не дошло";;
+          esac
+          if [ -n "$outside" ]; then
+            echo "outside=$outside" >> "$GITHUB_OUTPUT"
+            echo "::error::Выкладка $GITHUB_SHA остановилась не из-за правки: $outside"
+            {
+              echo "### Выкладка остановилась не из-за правки: $outside"
+              echo "Отменять слияние не нужно. Устраните причину и повторите упавшее задание."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           back="$(sed -n 's/^returned-sha: //p' "$RUNNER_TEMP/deploy.log" 2>/dev/null | tail -n 1)"
           if [ -n "$back" ]; then
             state="на прод возвращена версия ${back:0:12}"
@@ -245,6 +269,12 @@ jobs:
             echo "git revert $mainline$GITHUB_SHA"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Правка ни при чём: ${{ steps.failed.outputs.outside }}"
+        # Название читает автовыпуск (muai, OUTSIDE в office/auto_release/config.py):
+        # повторяет выкладку и не отменяет слияние.
+        if: failure() && steps.failed.outputs.outside != ''
+        run: echo "Устраните причину и повторите упавшее задание."
 
       # always(): при упавшем деплое этот вывод нужнее всего.
       # Строки логов контейнеров сюда не попадают: репозиторий публичный (см. log_summary
