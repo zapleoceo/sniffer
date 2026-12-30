@@ -22,7 +22,7 @@ import structlog
 from fastapi import Cookie, FastAPI, Form, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from sniffer.catalog_mcp.address import MOUNT, OWNER_PATH, PERSONAL_PATH, PUBLIC_HOST
+from sniffer.catalog_mcp.address import HOSTS, MOUNT, OWNER_PATH, PERSONAL_PATH, PUBLIC_HOST
 from sniffer.catalog_mcp.server import make_server
 from sniffer.catalog_mcp.watch_tools import bearer_token
 from sniffer.config import get_settings
@@ -167,14 +167,14 @@ def create_app() -> FastAPI:
         страница без CSP, и заметить это по диффу невозможно.
         """
         if request.url.path.rstrip("/") == MOUNT + OWNER_PATH:
-            if request.url.hostname != PUBLIC_HOST:
+            if request.url.hostname not in HOSTS:
                 return _json(421, {"error": "Invalid Host header."})
             if not owner_mcp.authorized(bearer_token(request)):
                 return _json(
                     401, {"error": "Owner MCP key required."}, {"WWW-Authenticate": "Bearer"}
                 )
         if request.url.path == MOUNT + PERSONAL_PATH:
-            if request.url.hostname != PUBLIC_HOST:
+            if request.url.hostname not in HOSTS:
                 return _json(421, {"error": "Invalid Host header."})
             if (origin := request.headers.get("origin")) and origin != f"https://{PUBLIC_HOST}":
                 return _json(403, {"error": "Invalid Origin header."})
