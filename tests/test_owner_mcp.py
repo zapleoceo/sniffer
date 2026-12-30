@@ -43,6 +43,14 @@ def rpc(
     )
 
 
+def test_owner_is_reachable_by_the_internal_name_only_with_the_key(owner_app: TestClient) -> None:
+    owner_app.base_url = "http://sniffer-dashboard:8005"
+    assert rpc(owner_app, "tools/list").status_code == 200
+    assert rpc(owner_app, "tools/list", token="").status_code == 401
+    owner_app.base_url = "http://other-name:8005"
+    assert rpc(owner_app, "tools/list").status_code == 421
+
+
 def test_owner_tools_require_separate_credential(owner_app: TestClient) -> None:
     assert rpc(owner_app, "tools/list", token="").status_code == 401
     assert (

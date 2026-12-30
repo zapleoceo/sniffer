@@ -15,7 +15,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, SkipValidation
 
-from sniffer.catalog_mcp.address import OWNER_PATH, PUBLIC_HOST
+from sniffer.catalog_mcp.address import ALLOWED_HOSTS, OWNER_PATH, PUBLIC_HOST
 from sniffer.config import get_settings
 from sniffer.dashboard import auth, catalog_settings, data, reauth
 from sniffer.dashboard import broker_agents as prompts
@@ -60,7 +60,7 @@ def make_server() -> FastMCP:
         json_response=True,
         max_request_body_size=262144,
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[PUBLIC_HOST, f"{PUBLIC_HOST}:443"],
+            allowed_hosts=ALLOWED_HOSTS,
             allowed_origins=[f"https://{PUBLIC_HOST}"],
         ),
     )

@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
-from sniffer.catalog_mcp.address import MCP_PATH, PERSONAL_PATH, PUBLIC_HOST
+from sniffer.catalog_mcp.address import ALLOWED_HOSTS, MCP_PATH, PERSONAL_PATH, PUBLIC_HOST
 from sniffer.catalog_mcp.watch_tools import MODELS, register_watches
 from sniffer.db.engine import session_scope
 from sniffer.db.repositories.public_catalog import PublicCatalogRepository
@@ -44,7 +44,7 @@ def make_server(*, personal: bool = False) -> FastMCP:
         json_response=True,
         max_request_body_size=16384,
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[PUBLIC_HOST, f"{PUBLIC_HOST}:443", "127.0.0.1:8005"],
+            allowed_hosts=[*ALLOWED_HOSTS, "127.0.0.1:8005"],
             allowed_origins=[f"https://{PUBLIC_HOST}"],
         ),
     )

@@ -148,7 +148,16 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
+    # Хаб Веры ходит сюда напрямую: http://sniffer-dashboard:8005/mcp/... Публичного
+    # домена у MCP больше нет (31.12.2026). Сеть создаёт Вера, в ней только Хаб: в общей
+    # vera3_default имя postgres указывало бы и на чужую базу.
+    networks: [default, hub]
     mem_limit: ${SNIFFER_MEM_DASHBOARD:-256m}
+
+networks:
+  hub:
+    name: vera3_sniffer
+    external: true
 
 volumes:
   sniffer_pgdata:
