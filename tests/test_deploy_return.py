@@ -14,16 +14,20 @@ from tests.shell_support import needs_bash
 from tests.sql_chain_support import ROOT
 
 RETURN_TAG = "docker tag sniffer:previous sniffer:local"
+RELEASE_IMAGE = "ghcr.io/zapleoceo/sniffer@sha256:" + "a" * 64
 
 FAKE_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$CALLS"
 case "$*" in
-  "compose build"*) [ -z "${BUILD_FAILS:-}" ] || exit 1 ;;
+  "image inspect -f"*) echo "${IMAGE_REVISION:-$TARGET_SHA}" ;;
+  "image inspect ghcr.io"*) exit 1 ;;
+  "pull ghcr.io"*) [ -z "${PULL_FAILS:-}" ] || exit 1 ;;
   "tag sniffer:previous"*) [ -z "${RETURN_FAILS:-}" ] || exit 1 ;;
   "compose exec"*"-At"*) echo pass ;;
   "exec"*) echo 99 ;;
   "compose ps -q"*) echo cid ;;
   "compose"*"config --services") echo bot ;;
+  "inspect -f {{.Image}}"*) echo sha256:old ;;
   "inspect"*RestartCount*) echo "running 0" ;;
   "inspect"*) echo healthy ;;
 esac
@@ -90,13 +94,14 @@ class Server:
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "CALLS": self.calls.as_posix(),
             "FS_ROOT": self.root.as_posix(),
+            "TARGET_SHA": sha,
             "DISK_LIMIT_PCT": "101",
             "DISK_WARN_PCT": "101",
             "SETTLE_S": "0",
             **extra,
         }
         return subprocess.run(  # noqa: S603
-            [bash, DEPLOY.as_posix(), self.checkout.as_posix(), sha],
+            [bash, DEPLOY.as_posix(), "--image", RELEASE_IMAGE, self.checkout.as_posix(), sha],
             env=env,
             capture_output=True,
             encoding="utf-8",
@@ -113,23 +118,44 @@ def test_the_returned_image_is_the_one_compose_runs() -> None:
 
 
 @needs_bash
-@pytest.mark.parametrize(("fault", "code"), [("BROKEN", 40), ("BUILD_FAILS", 1)])
-def test_a_failed_deploy_returns_the_previous_version(
-    tmp_path: Path, fault: str, code: int
-) -> None:
+def test_a_failed_deploy_returns_the_previous_version(tmp_path: Path) -> None:
     server = Server(tmp_path)
-    done = server.deploy(server.new, **{fault: "1"})
-    assert done.returncode == code, done.stdout + done.stderr
+    done = server.deploy(server.new, BROKEN="1")
+    assert done.returncode == 40, done.stdout + done.stderr
     assert server.head() == server.old
     assert f"returned-sha: {server.old}" in done.stdout.splitlines()
     calls = server.calls.read_text(encoding="utf-8").splitlines()
+    assert calls.index("docker tag sha256:old sniffer:previous") < calls.index(
+        f"docker tag {RELEASE_IMAGE} sniffer:local"
+    )
     after = calls[calls.index(RETURN_TAG) :]
-    assert "docker compose --profile agent-catalog up -d --remove-orphans" in after
+    restart = (
+        "docker compose --profile agent-catalog up -d --remove-orphans --no-build --pull never"
+    )
+    assert restart in after
 
     done = server.deploy(server.next)
     assert done.returncode == 0, done.stdout + done.stderr
     assert server.head() == server.next
     assert "returned-sha:" not in done.stdout
+    assert f"deployed-image: {RELEASE_IMAGE}" in done.stdout.splitlines()
+
+
+@needs_bash
+@pytest.mark.parametrize("fault", [{"PULL_FAILS": "1"}, {"IMAGE_REVISION": "unexpected"}])
+def test_unconfirmed_image_leaves_current_release_running(
+    tmp_path: Path, fault: dict[str, str]
+) -> None:
+    server = Server(tmp_path)
+    done = server.deploy(server.new, **fault)
+    assert done.returncode == 21, done.stdout + done.stderr
+    assert server.head() == server.old
+    calls = server.calls.read_text(encoding="utf-8").splitlines()
+    assert f"docker pull {RELEASE_IMAGE}" in calls
+    assert not any(
+        call.startswith("docker tag ") or " up -d" in call or "compose build" in call
+        for call in calls
+    )
 
 
 @needs_bash
@@ -143,7 +169,7 @@ def test_a_failed_return_is_said_aloud(tmp_path: Path) -> None:
 
 @needs_bash
 @pytest.mark.parametrize("warn", ["0", "101"])
-def test_the_shared_cache_cleanup_runs_before_the_build_and_after_the_deploy(
+def test_the_shared_cache_cleanup_runs_before_the_pull_and_after_the_deploy(
     tmp_path: Path, warn: str
 ) -> None:
     server = Server(tmp_path)
@@ -152,7 +178,8 @@ def test_the_shared_cache_cleanup_runs_before_the_build_and_after_the_deploy(
     done = server.deploy(server.new, DISK_WARN_PCT=warn, SHARED_CLEANUP=cleanup.as_posix())
     assert done.returncode == 0, done.stdout + done.stderr
     calls = server.calls.read_text(encoding="utf-8").splitlines()
-    build = next(i for i, call in enumerate(calls) if "compose build" in call)
-    assert calls[:build].count("cleanup 12 180") == (warn == "0")
-    assert calls[build:].count("cleanup 12 180") == 1
+    pull = calls.index(f"docker pull {RELEASE_IMAGE}")
+    assert calls[:pull].count("cleanup 12 180") == (warn == "0")
+    assert calls[pull:].count("cleanup 12 180") == 1
+    assert not any("compose build" in call for call in calls)
     assert not [call for call in calls if "builder prune" in call]

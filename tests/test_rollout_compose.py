@@ -106,7 +106,8 @@ def test_deploy_includes_profile_and_rejects_idle_public_collector() -> None:
     deploy = DEPLOY.read_text(encoding="utf-8")
 
     assert 'COMPOSE_PROFILE_ARGS="--profile agent-catalog"' in deploy
-    assert "docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans" in deploy
+    restart = "docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans --no-build --pull never"
+    assert restart in deploy
     assert 's.catalog_mode in ("catalog", "listings", "listings_pilot")' in deploy
     assert "s.agent_collector_enabled" in deploy
     assert "s.broker_project_key.strip()" in deploy
@@ -196,6 +197,7 @@ def test_the_log_summary_prints_counts_and_never_a_log_line(tmp_path: Path) -> N
         ("10", True),
         ("15", True),
         ("20", True),
+        ("21", True),
         ("41", True),
         ("255", True),
         ("", True),

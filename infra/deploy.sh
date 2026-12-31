@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # Деплой SnifferBot. Скрипт выполняется НА сервере.
 #
-# Из CI:   workflow копирует этот файл в /tmp и запускает `bash /tmp/... <path> <sha>`
-# Руками:  cd /var/www/sniffer && bash infra/deploy.sh
+# Из CI:   workflow передаёт SHA и неизменяемый digest собранного образа.
+# Руками:  recovery workflow на master или `bash infra/deploy.sh --image <digest>`.
 # Проверка без изменений: bash infra/deploy.sh --check
 # Сводка логов без деплоя: bash infra/deploy.sh --summary (только счётчики)
 #
-# Идемпотентен: повторный запуск на том же коммите не пересобирает образ и не
+# Идемпотентен: повторный запуск с тем же digest использует имеющийся образ и не
 # трогает контейнеры сверх `up -d`.
 #
 # Коды выхода:
 #   10  окружение не готово (нет каталога, .env, docker)
 #   15  деплой уже идёт (занят замок)
-#   20  на диске нет места — сборка отменена
+#   20  на диске нет места
+#   21  образ из CI недоступен или не соответствует целевому коммиту
 #   40  контейнеры не поднялись или перезапускаются по кругу
 # Сбой после смены кода возвращает прежнюю версию: строка `returned-sha: <sha>`.
 set -euo pipefail
@@ -21,21 +22,26 @@ DEPLOY_PATH_DEFAULT=/var/www/sniffer
 
 PREFLIGHT_ONLY=${PREFLIGHT_ONLY:-0}
 SUMMARY_ONLY=${SUMMARY_ONLY:-0}
-FORCE_BUILD=${FORCE_BUILD:-0}
+RELEASE_IMAGE=""
+REGISTRY_USER=""
 POS1=""
 POS2=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--preflight) PREFLIGHT_ONLY=1 ;;
-    --force-build)       FORCE_BUILD=1 ;;
+    --image|--registry-user)
+      [ "$#" -gt 1 ] && [[ "$2" != -* ]] || { echo "нет значения для $1" >&2; exit 2; }
+      if [ "$1" = --image ]; then RELEASE_IMAGE="$2"; else REGISTRY_USER="$2"; fi
+      shift
+      ;;
     --summary)           SUMMARY_ONLY=1 ;;
     -h|--help)
       cat <<'USAGE'
-deploy.sh [--check] [--force-build] [--summary] [DEPLOY_PATH] [TARGET_REF]
+deploy.sh [--check] [--summary] [--image IMAGE] [DEPLOY_PATH] [TARGET_REF]
 
   --check        только проверки (диск, окружение), ничего не меняет
-  --force-build  пересобрать образ, даже если исходники не менялись
+  --image        ghcr.io/zapleoceo/sniffer@sha256:... из принятого CI на TARGET_REF
   --summary      только сводка логов контейнеров (счётчики, без строк), ничего не меняет
 
   DEPLOY_PATH    по умолчанию /var/www/sniffer
@@ -65,16 +71,6 @@ TARGET_REF="${POS2:-${TARGET_REF:-origin/master}}"
 # честного отказа: остаются битые слои, которые занимают место дальше.
 DISK_LIMIT_PCT="${DISK_LIMIT_PCT:-85}"
 DISK_WARN_PCT="${DISK_WARN_PCT:-80}"
-
-# Все четыре сервиса приложения собираются из одного Dockerfile в один тег,
-# поэтому сборка нужна ровно одна. `docker compose build` без аргументов
-# запустил бы четыре параллельно — на машине с ~1 ГБ свободной памяти это
-# гарантированный OOM. Список держится в синхроне с docker-compose.yml.
-BUILD_SERVICE="${BUILD_SERVICE:-collector}"
-
-# Пути, изменение которых требует пересборки образа. Правка compose или доков
-# пересборки не требует — достаточно `up -d`.
-BUILD_TRIGGER_RE='^(src/|Dockerfile$|pyproject\.toml$|uv\.lock$)'
 
 SETTLE_S="${SETTLE_S:-20}"
 LOG_TAIL="${LOG_TAIL:-30}"
@@ -423,7 +419,7 @@ fi
 
 if [ "$USED" -ge "$DISK_LIMIT_PCT" ]; then
   {
-    echo "диск занят на ${USED}% при пороге ${DISK_LIMIT_PCT}% — деплой отменён ДО сборки."
+    echo "диск занят на ${USED}% при пороге ${DISK_LIMIT_PCT}% — деплой отменён."
     echo
     echo "Что посмотреть:"
     echo "  df -h /"
@@ -575,7 +571,7 @@ return_previous() {
   log "возврат на $RETURN_SHA"
   git checkout -q -f -B master "$RETURN_SHA" || return 1
   docker tag "${APP_IMAGE%:*}:previous" "$APP_IMAGE" || return 1
-  docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans || return 1
+  docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans --no-build --pull never || return 1
   FAIL=0
   check_containers
   check_dashboard
@@ -604,49 +600,63 @@ if [ -n "$DIRT" ]; then
 fi
 
 git fetch --prune --quiet origin
-if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$(git rev-parse "$TARGET_REF^{commit}")" ] &&
-   docker tag "$APP_IMAGE" "${APP_IMAGE%:*}:previous" 2>/dev/null; then
+NEW_SHA="$(git rev-parse --verify --end-of-options "$TARGET_REF^{commit}")"
+
+# ── 4. Образ CI ──────────────────────────────────────────────────────────────
+# Сначала проверяем digest и ревизию. До успеха этого шага checkout, теги
+# приложения и запущенные контейнеры остаются на прежней версии.
+pull_release_image() (
+  if [ -n "$REGISTRY_USER" ]; then
+    DOCKER_CONFIG="$(mktemp -d)" || exit 1
+    export DOCKER_CONFIG
+    trap 'rm -f -- "$DOCKER_CONFIG/config.json"; rmdir -- "$DOCKER_CONFIG"' EXIT
+    # Непустой auths отключает подбор глобального credential helper.
+    printf '%s\n' '{"auths":{"ghcr.io":{}}}' >"$DOCKER_CONFIG/config.json" || exit 1
+    docker login ghcr.io --username "$REGISTRY_USER" --password-stdin || exit 1
+  fi
+  docker pull "$RELEASE_IMAGE"
+)
+
+log "образ CI"
+if [ -n "$RELEASE_IMAGE" ]; then
+  [[ "$RELEASE_IMAGE" =~ ^ghcr\.io/zapleoceo/sniffer@sha256:[0-9a-f]{64}$ ]] ||
+    die "ожидается digest образа ghcr.io/zapleoceo/sniffer" 21
+  if ! docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1; then
+    pull_release_image || die "не удалось получить образ GHCR" 21
+  fi
+else
+  RELEASE_IMAGE="$APP_IMAGE"
+fi
+REVISION="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RELEASE_IMAGE" 2>/dev/null)" ||
+  die "нет образа для $NEW_SHA — запустите recovery workflow или укажите --image" 21
+[ "$REVISION" = "$NEW_SHA" ] ||
+  die "образ не соответствует $NEW_SHA — запустите recovery workflow или укажите --image" 21
+USED="$(disk_worst)"
+[ "$USED" -lt "$DISK_LIMIT_PCT" ] ||
+  die "образ загружен, но на диске занято ${USED}% — действующая версия сохранена" 20
+
+PREV_IMAGE="$APP_IMAGE"
+PREV_CID="$(docker compose ps -q collector)"
+if [ -n "$PREV_CID" ]; then
+  PREV_IMAGE="$(docker inspect -f '{{.Image}}' "$PREV_CID")" ||
+    die "не удалось определить образ работающего collector для отката" 21
+  docker image inspect "$PREV_IMAGE" >/dev/null 2>&1 ||
+    die "образ работающего collector не найден для отката" 21
+fi
+if [ -n "$PREV_SHA" ] && docker image inspect "$PREV_IMAGE" >/dev/null 2>&1; then
+  docker tag "$PREV_IMAGE" "${APP_IMAGE%:*}:previous"
   RETURN_SHA="$PREV_SHA"
 else
-  info "прежней версии для возврата нет: коммит тот же или образа нет на машине"
+  info "прежней версии для возврата нет: образа нет на машине"
 fi
 git reset -q --hard HEAD
-git checkout -q -B master "$TARGET_REF"
-NEW_SHA="$(git rev-parse HEAD)"
+git checkout -q -B master "$NEW_SHA"
+if [ "$RELEASE_IMAGE" != "$APP_IMAGE" ]; then
+  docker tag "$RELEASE_IMAGE" "$APP_IMAGE"
+fi
 info "было:  ${PREV_SHA:-—}"
 info "стало: $NEW_SHA"
 git --no-pager log -1 --format='   %h %s (%an, %ar)'
-
-# ── 4. Сборка — только если менялось то, что попадает в образ ───────────────
-log "сборка"
-NEED_BUILD=0
-if [ "$FORCE_BUILD" -eq 1 ]; then
-  NEED_BUILD=1; info "причина: --force-build"
-elif [ -z "$PREV_SHA" ]; then
-  NEED_BUILD=1; info "причина: первый деплой"
-else
-  CHANGED="$(git diff --name-only "$PREV_SHA" "$NEW_SHA" 2>/dev/null || echo FORCE)"
-  if [ "$CHANGED" = "FORCE" ]; then
-    NEED_BUILD=1; info "причина: предыдущий коммит недоступен, сравнить не с чем"
-  elif echo "$CHANGED" | grep -qE "$BUILD_TRIGGER_RE"; then
-    NEED_BUILD=1
-    info "причина: изменилось содержимое образа —"
-    echo "$CHANGED" | grep -E "$BUILD_TRIGGER_RE" | sed 's/^/     /'
-  fi
-fi
-
-if [ "$NEED_BUILD" -eq 0 ]; then
-  IMG="$(docker compose config --images "$BUILD_SERVICE" 2>/dev/null | head -n1 || true)"
-  if [ -n "$IMG" ] && ! docker image inspect "$IMG" >/dev/null 2>&1; then
-    NEED_BUILD=1; info "причина: образа $IMG нет на машине"
-  fi
-fi
-
-if [ "$NEED_BUILD" -eq 1 ]; then
-  docker compose build "$BUILD_SERVICE"
-else
-  info "образ актуален, пропускаю"
-fi
 
 # ── 4.25 Конфигурация публичного каталога ───────────────────────────────────
 # `running` недостаточно: runtime намеренно простаивает без обязательного
@@ -654,12 +664,12 @@ fi
 # исполнять. Проверяем ЭФФЕКТИВНОЕ окружение compose в одноразовых контейнерах
 # до рестарта клиентского бота; значения секретов наружу не печатаются.
 log "конфигурация публичного каталога"
-if ! docker compose $COMPOSE_PROFILE_ARGS run --rm --no-deps --entrypoint python bot -c \
+if ! docker compose $COMPOSE_PROFILE_ARGS run --rm --no-deps --pull never -T --entrypoint python bot -c \
   'from sniffer.config import Settings; s=Settings(); raise SystemExit(0 if s.catalog_mode in ("catalog", "listings", "listings_pilot") and s.agent_collector_enabled and bool(s.broker_project_key.strip()) else 1)'
 then
   die "бот не готов к публичному каталогу: проверить CATALOG_MODE, AGENT_COLLECTOR_ENABLED и BROKER_PROJECT_KEY" 40
 fi
-if ! docker compose $COMPOSE_PROFILE_ARGS run --rm --no-deps --entrypoint python agent-collector -c \
+if ! docker compose $COMPOSE_PROFILE_ARGS run --rm --no-deps --pull never -T --entrypoint python agent-collector -c \
   'from sniffer.config import Settings; s=Settings(); raise SystemExit(0 if s.agent_collector_enabled and bool(s.broker_project_key.strip()) else 1)'
 then
   die "agent-collector не готов: проверить AGENT_COLLECTOR_ENABLED и BROKER_PROJECT_KEY" 40
@@ -689,7 +699,7 @@ info "бот и agent-collector получили обязательные нас
 # Postgres поднимаем первым и ждём healthy: миграция в неподнятую базу — гонка,
 # а app-контейнеры обязаны стартовать уже на новой схеме.
 log "миграции схемы"
-docker compose $COMPOSE_PROFILE_ARGS up -d postgres
+docker compose $COMPOSE_PROFILE_ARGS up -d --no-build postgres
 PG_MIG_CID="$(docker compose ps -q postgres 2>/dev/null | head -n1 || true)"
 if [ -z "$PG_MIG_CID" ]; then
   die "postgres не поднялся — миграции применить негде" 40
@@ -732,7 +742,7 @@ log "запуск"
 catalog_billing_gate
 # --remove-orphans действует внутри compose-проекта sniffer и до контейнеров
 # Веры и Степана не дотягивается.
-docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans
+docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans --no-build --pull never
 
 # ── 6. Здоровье ─────────────────────────────────────────────────────────────
 log "здоровье (даю ${SETTLE_S}с на прогрев)"
@@ -783,10 +793,10 @@ fi
 
 # 3. Образ рабочий: код импортируется. Ловит битую сборку и сломанные
 #    зависимости до того, как их поймает клиент.
-if docker compose run --rm --no-deps -T bot python -c "import sniffer, sniffer.search.planner, sniffer.sources.base, sniffer.dashboard.app" >/dev/null 2>&1; then
+if docker compose run --rm --no-deps --pull never -T bot python -c "import sniffer, sniffer.search.planner, sniffer.sources.base, sniffer.dashboard.app" >/dev/null 2>&1; then
   info "импорт модулей: ок"
 else
-  echo "   образ собран, но модули не импортируются" >&2
+  echo "   в полученном образе не импортируются модули" >&2
   FAIL=1
 fi
 
@@ -828,4 +838,5 @@ if [ "${BACKUP_WARN:-0}" -ne 0 ]; then
   echo "ВНИМАНИЕ: деплой прошёл, но резервная копия БД не в расписании (см. шаг «резервная копия БД») — БД остаётся в одном экземпляре" >&2
 fi
 
+[ "$RELEASE_IMAGE" = "$APP_IMAGE" ] || echo "deployed-image: $RELEASE_IMAGE"
 log "готово: $NEW_SHA"
