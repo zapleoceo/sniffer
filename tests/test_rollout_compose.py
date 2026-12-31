@@ -253,3 +253,12 @@ def test_only_a_broken_change_is_named_for_revert(tmp_path: Path, code: str, out
     subprocess.run([bash, "-ec", script], cwd=tmp_path, env=env, check=True, timeout=30)  # noqa: S603
     assert ("git revert" not in (tmp_path / "summary").read_text(encoding="utf-8")) is outside
     assert (tmp_path / "output").exists() is outside
+
+
+def test_deploy_runs_after_the_image_even_when_quality_is_skipped() -> None:
+    """При push в master `quality` пропускается; выкладка из-за этого пропускаться не должна."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    deploy = text[text.index("\n  deploy:") :]
+    head = deploy[: deploy.index("runs-on:")]
+    assert "needs: image" in head
+    assert "if: ${{ !cancelled() && needs.image.result == 'success' }}" in head

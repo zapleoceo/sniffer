@@ -144,6 +144,8 @@ jobs:
   deploy:
     name: deploy на Hetzner
     needs: image
+    # Без условия job пропускается вместе с quality, хотя образ уже собран.
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
