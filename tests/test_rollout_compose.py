@@ -106,7 +106,8 @@ def test_deploy_includes_profile_and_rejects_idle_public_collector() -> None:
     deploy = DEPLOY.read_text(encoding="utf-8")
 
     assert 'COMPOSE_PROFILE_ARGS="--profile agent-catalog"' in deploy
-    assert "docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans" in deploy
+    restart = "docker compose $COMPOSE_PROFILE_ARGS up -d --remove-orphans --no-build --pull never"
+    assert restart in deploy
     assert 's.catalog_mode in ("catalog", "listings", "listings_pilot")' in deploy
     assert "s.agent_collector_enabled" in deploy
     assert "s.broker_project_key.strip()" in deploy
@@ -190,12 +191,45 @@ def test_the_log_summary_prints_counts_and_never_a_log_line(tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="нужен bash")
+@pytest.mark.parametrize("known_hosts", ["", "other.test ssh-ed25519 AAAA"])
+def test_deploy_requires_a_pinned_host_before_writing_the_ssh_key(
+    tmp_path: Path, known_hosts: str
+) -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    assert "ssh-keyscan" not in workflow
+    block = workflow.split("- name: Ключ и known_hosts\n", 1)[1]
+    block = block.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    script = "".join(line[10:] + "\n" for line in block.splitlines())
+    bash = shutil.which("bash")
+    assert bash is not None
+    done = subprocess.run(  # noqa: S603
+        [bash, "-ec", script],
+        cwd=tmp_path,
+        env=os.environ
+        | {
+            "SSH_HOST": "example.test",
+            "SSH_PORT": "9617",
+            "SSH_KNOWN_HOSTS": known_hosts,
+            "SSH_PRIVATE_KEY": "synthetic",
+            "RUNNER_TEMP": ".",
+        },
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert b"SSH_KNOWN_HOSTS" in done.stdout
+    assert not (tmp_path / "sniffer_deploy_key").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="нужен bash")
 @pytest.mark.parametrize(
     ("code", "outside"),
     [
         ("10", True),
         ("15", True),
         ("20", True),
+        ("21", True),
         ("41", True),
         ("255", True),
         ("", True),
