@@ -565,6 +565,8 @@ check_dashboard() {
 # действует, поэтому каждый шаг сам говорит об отказе. Схема базы не трогается:
 # миграции идут только вперёд. Код выхода остаётся кодом исходного сбоя.
 APP_IMAGE=sniffer:local
+MANUAL_IMAGE=sniffer:manual-previous
+MANUAL_RECEIPT=.git/sniffer-manual-rollback
 RETURN_SHA=""
 
 return_previous() {
@@ -624,13 +626,23 @@ if [ -n "$RELEASE_IMAGE" ]; then
   if ! docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1; then
     pull_release_image || die "не удалось получить образ GHCR" 21
   fi
+  REVISION="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RELEASE_IMAGE")" ||
+    die "не удалось прочитать OCI-ревизию образа" 21
+  [ "$REVISION" = "$NEW_SHA" ] || die "образ GHCR не соответствует $NEW_SHA" 21
 else
   RELEASE_IMAGE="$APP_IMAGE"
+  REVISION="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$APP_IMAGE" 2>/dev/null || true)"
+  if [ "$REVISION" != "$NEW_SHA" ]; then
+    if ! { [ -f "$MANUAL_RECEIPT" ] &&
+      read -r SAVED_SHA SAVED_ID < "$MANUAL_RECEIPT" &&
+      [ "$SAVED_SHA" = "$NEW_SHA" ] && [ -n "$SAVED_ID" ] &&
+      [ "$(docker image inspect -f '{{.Id}}' "$MANUAL_IMAGE" 2>/dev/null)" = "$SAVED_ID" ]; }; then
+      die "нет подтверждённого образа для $NEW_SHA — запустите recovery workflow или укажите --image" 21
+    fi
+    RELEASE_IMAGE="$SAVED_ID"
+    info "ручной возврат: $SAVED_SHA использует сохранённый образ $SAVED_ID"
+  fi
 fi
-REVISION="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RELEASE_IMAGE" 2>/dev/null)" ||
-  die "нет образа для $NEW_SHA — запустите recovery workflow или укажите --image" 21
-[ "$REVISION" = "$NEW_SHA" ] ||
-  die "образ не соответствует $NEW_SHA — запустите recovery workflow или укажите --image" 21
 USED="$(disk_worst)"
 [ "$USED" -lt "$DISK_LIMIT_PCT" ] ||
   die "образ загружен, но на диске занято ${USED}% — действующая версия сохранена" 20
@@ -812,6 +824,20 @@ if [ "$FAIL" -ne 0 ]; then
   exit 40
 fi
 log "проверка пройдена: деплой успешен"
+if [ -n "$RETURN_SHA" ] && [ "$RETURN_SHA" != "$NEW_SHA" ]; then
+  # Отдельный тег переживает очередной неудачный релиз и уборку образов.
+  if ! (
+    receipt_tmp="$(mktemp "$MANUAL_RECEIPT.XXXXXX")" || exit 1
+    trap 'rm -f -- "$receipt_tmp"' EXIT
+    PREVIOUS_TAG="${APP_IMAGE%:*}:previous"
+    SAVED_ID="$(docker image inspect -f '{{.Id}}' "$PREVIOUS_TAG")" && [ -n "$SAVED_ID" ] &&
+      docker tag "$SAVED_ID" "$MANUAL_IMAGE" &&
+      printf '%s %s\n' "$RETURN_SHA" "$SAVED_ID" > "$receipt_tmp" &&
+      mv -f "$receipt_tmp" "$MANUAL_RECEIPT"
+  ); then
+    echo "::warning::предыдущий образ для ручного возврата не сохранён" >&2
+  fi
+fi
 RETURN_SHA=""
 
 # ── 7. Уборка ───────────────────────────────────────────────────────────────
@@ -838,5 +864,5 @@ if [ "${BACKUP_WARN:-0}" -ne 0 ]; then
   echo "ВНИМАНИЕ: деплой прошёл, но резервная копия БД не в расписании (см. шаг «резервная копия БД») — БД остаётся в одном экземпляре" >&2
 fi
 
-[ "$RELEASE_IMAGE" = "$APP_IMAGE" ] || echo "deployed-image: $RELEASE_IMAGE"
+if [[ "$RELEASE_IMAGE" == ghcr.io/* ]]; then echo "deployed-image: $RELEASE_IMAGE"; fi
 log "готово: $NEW_SHA"

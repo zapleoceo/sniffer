@@ -16,13 +16,15 @@ from tests.sql_chain_support import ROOT
 RETURN_TAG = "docker tag sniffer:previous sniffer:local"
 RELEASE_IMAGE = "ghcr.io/zapleoceo/sniffer@sha256:" + "a" * 64
 
-FAKE_DOCKER = r"""#!/bin/bash
+FAKE_DOCKER = r"""docker() {
 echo "docker $*" >> "$CALLS"
 case "$*" in
+  "image inspect -f {{.Id}} sniffer:manual-previous") echo "${SAVED_IMAGE_ID:-sha256:old}" ;;
+  "image inspect -f {{.Id}} sniffer:previous") echo sha256:old ;;
   "image inspect -f"*) echo "${IMAGE_REVISION:-$TARGET_SHA}" ;;
-  "image inspect ghcr.io"*) exit 1 ;;
-  "pull ghcr.io"*) [ -z "${PULL_FAILS:-}" ] || exit 1 ;;
-  "tag sniffer:previous"*) [ -z "${RETURN_FAILS:-}" ] || exit 1 ;;
+  "image inspect ghcr.io"*) return 1 ;;
+  "pull ghcr.io"*) [ -z "${PULL_FAILS:-}" ] || return 1 ;;
+  "tag sniffer:previous"*) [ -z "${RETURN_FAILS:-}" ] || return 1 ;;
   "compose exec"*"-At"*) echo pass ;;
   "exec"*) echo 99 ;;
   "compose ps -q"*) echo cid ;;
@@ -31,12 +33,14 @@ case "$*" in
   "inspect"*RestartCount*) echo "running 0" ;;
   "inspect"*) echo healthy ;;
 esac
-exit 0
+return 0
+}
 """
 
-FAKE_CURL = rf"""#!/bin/bash
-if [ -n "${{BROKEN:-}}" ] && ! grep -qx "{RETURN_TAG}" "$CALLS"; then exit 22; fi
+FAKE_CURL = rf"""curl() {{
+if [ -n "${{BROKEN:-}}" ] && ! grep -qx "{RETURN_TAG}" "$CALLS"; then return 22; fi
 echo '{{"missing":[]}}'
+}}
 """
 
 
@@ -44,20 +48,16 @@ class Server:
     """Каталог сервера на коммите `old`; в origin/master уже есть `new` и `next`."""
 
     def __init__(self, tmp: Path) -> None:
-        self.origin, self.checkout, self.bin = tmp / "origin", tmp / "server", tmp / "bin"
+        self.origin, self.checkout = tmp / "origin", tmp / "server"
         self.calls = tmp / "calls.txt"
         self.calls.touch()
         self.root = tmp / "fs"
-        for folder in (self.origin / "infra" / "sql", self.origin / "src", self.bin, self.root):
+        for folder in (self.origin / "infra" / "sql", self.origin / "src", self.root):
             folder.mkdir(parents=True)
-        for name, body in (
-            ("docker", FAKE_DOCKER),
-            ("curl", FAKE_CURL),
-            ("sleep", "#!/bin/bash\n"),
-            ("flock", "#!/bin/bash\n"),
-        ):
-            (self.bin / name).write_bytes(body.encode())
-            (self.bin / name).chmod(0o755)
+        # Functions take precedence over real curl.exe on Git Bash for Windows.
+        self.shell_mocks = tmp / "shell-mocks.sh"
+        shell_mocks = FAKE_DOCKER + FAKE_CURL + "sleep() { :; }\nflock() { :; }\n"
+        self.shell_mocks.write_bytes(shell_mocks.encode())
         (self.origin / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
         (self.origin / "infra" / "sql" / "001_init.sql").write_text("select 1;\n", encoding="utf-8")
         (self.origin / ".gitignore").write_text(".env\n", encoding="utf-8")
@@ -87,11 +87,13 @@ class Server:
     def head(self) -> str:
         return self.git(self.checkout, "rev-parse", "HEAD")
 
-    def deploy(self, sha: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    def deploy(
+        self, sha: str, *, image: str = RELEASE_IMAGE, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
         bash = shutil.which("bash")
         assert bash is not None
         env = os.environ | {
-            "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+            "BASH_ENV": self.shell_mocks.as_posix(),
             "CALLS": self.calls.as_posix(),
             "FS_ROOT": self.root.as_posix(),
             "TARGET_SHA": sha,
@@ -100,8 +102,9 @@ class Server:
             "SETTLE_S": "0",
             **extra,
         }
+        image_args = ["--image", image] if image else []
         return subprocess.run(  # noqa: S603
-            [bash, DEPLOY.as_posix(), "--image", RELEASE_IMAGE, self.checkout.as_posix(), sha],
+            [bash, DEPLOY.as_posix(), *image_args, self.checkout.as_posix(), sha],
             env=env,
             capture_output=True,
             encoding="utf-8",
@@ -156,6 +159,29 @@ def test_unconfirmed_image_leaves_current_release_running(
         call.startswith("docker tag ") or " up -d" in call or "compose build" in call
         for call in calls
     )
+
+
+@needs_bash
+def test_manual_return_after_success_uses_the_saved_exact_image(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+    done = server.deploy(server.new)
+    assert done.returncode == 0, done.stdout + done.stderr
+    receipt = server.checkout / ".git" / "sniffer-manual-rollback"
+    assert receipt.read_text(encoding="utf-8").strip() == f"{server.old} sha256:old"
+
+    rejected = server.deploy(
+        server.old, image="", IMAGE_REVISION=server.new, SAVED_IMAGE_ID="sha256:other"
+    )
+    assert rejected.returncode == 21, rejected.stdout + rejected.stderr
+    assert server.head() == server.new
+
+    server.calls.write_text("", encoding="utf-8")
+    done = server.deploy(server.old, image="", IMAGE_REVISION=server.new)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert server.head() == server.old
+    calls = server.calls.read_text(encoding="utf-8").splitlines()
+    assert "docker tag sha256:old sniffer:local" in calls
+    assert not any(call.startswith("docker pull ") for call in calls)
 
 
 @needs_bash

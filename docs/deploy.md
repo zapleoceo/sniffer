@@ -468,7 +468,7 @@ Settings → Secrets and variables → Actions → **New repository secret**.
 | `SSH_HOST` | да | `195.201.31.49` |
 | `SSH_USER` | да | `root` |
 | `SSH_PORT` | **на этой машине да** | `9617` — без него workflow пойдёт на 22 и упрётся в отказ |
-| `SSH_KNOWN_HOSTS` | желательно | Вывод `ssh-keyscan -p 9617 195.201.31.49`. Без него ключ хоста принимается без проверки, и в лог падает `::warning::` |
+| `SSH_KNOWN_HOSTS` | обязательно | Строка known_hosts для `[195.201.31.49]:9617` с публичным ключом SSH-сервера, сверенным через доверенный операторский канал. Пустой секрет и запись для другого адреса блокируют выкладку |
 | `DEPLOY_PATH` | нет | Только если каталог не `/var/www/sniffer` |
 
 Проверить ключ до первого деплоя:
@@ -709,6 +709,7 @@ cd /var/www/sniffer
 
 bash infra/deploy.sh --check          # только проверки, ничего не меняет
 bash infra/deploy.sh --summary        # счётчики логов
+bash infra/deploy.sh /var/www/sniffer <previous_sha>
 bash infra/deploy.sh --image ghcr.io/zapleoceo/sniffer@sha256:<digest> /var/www/sniffer <sha>
 ```
 
@@ -716,6 +717,12 @@ bash infra/deploy.sh --image ghcr.io/zapleoceo/sniffer@sha256:<digest> /var/www/
 Прямой запуск со значением `--image` использует digest из принятого CI и
 имеющиеся у оператора права чтения GHCR. Без флага скрипт переиспользует
 локальный `sniffer:local`, когда его OCI-ревизия точно совпадает с целью.
+Для ручного отката на предыдущую успешную версию скрипт проверяет SHA и ID
+локально сохранённого образа `sniffer:manual-previous` по квитанции в
+`.git/sniffer-manual-rollback`. Квитанция обновляется после успешного
+переключения между разными SHA. Она поддерживает и последний образ старой
+серверной сборки без OCI-метки. Для другого SHA используйте digest из
+`deployed-image:` в журнале соответствующего успешного выпуска.
 
 Через `bash`, а не `./`: файл коммитился с Windows, где git не хранит бит
 исполнения, и на сервере он может приехать без `+x`. Чтобы это починить один

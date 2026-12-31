@@ -199,28 +199,16 @@ jobs:
           set -euo pipefail
           # $RUNNER_TEMP, а не рабочая копия: каталог живёт ровно столько,
           # сколько job, и не попадает ни в артефакты, ни в кэш.
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          touch ~/.ssh/known_hosts
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/sniffer_deploy_key"
-          chmod 600 "$RUNNER_TEMP/sniffer_deploy_key"
-
-          if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
-            printf '%s\n' "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
-            echo "ключ хоста взят из секрета SSH_KNOWN_HOSTS"
-          else
-            # Без пиннинга: доверяем тому, что отдал сервер при первом
-            # соединении. Заведите SSH_KNOWN_HOSTS, чтобы закрыть MITM.
-            ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
-            echo "::warning::SSH_KNOWN_HOSTS не задан — ключ хоста принят без проверки"
-          fi
-
-          if [ ! -s ~/.ssh/known_hosts ]; then
-            echo "::error::ключ хоста не получен: $SSH_HOST:$SSH_PORT не отвечает."
-            echo "Проверить секреты SSH_HOST и SSH_PORT — порт на этом сервере"
-            echo "нестандартный, значение в docs/deploy.md, раздел «GitHub Secrets»."
+          umask 077
+          host="$SSH_HOST"
+          [ "$SSH_PORT" = 22 ] || host="[$SSH_HOST]:$SSH_PORT"
+          known_hosts="$RUNNER_TEMP/sniffer_known_hosts"
+          printf '%s\n' "${SSH_KNOWN_HOSTS:-}" > "$known_hosts"
+          if ! ssh-keygen -F "$host" -f "$known_hosts" >/dev/null; then
+            echo "::error::SSH_KNOWN_HOSTS не содержит закреплённого ключа для $host."
             exit 1
           fi
-          chmod 600 ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/sniffer_deploy_key"
 
       - name: Деплой (диск → образ GHCR → git → up -d)
         id: release
@@ -238,7 +226,8 @@ jobs:
           OPTS=(-i "$RUNNER_TEMP/sniffer_deploy_key"
                 -o BatchMode=yes -o ConnectTimeout=15
                 -o ServerAliveInterval=30 -o ServerAliveCountMax=20
-                -o StrictHostKeyChecking=yes)
+                -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/sniffer_known_hosts"
+                -o GlobalKnownHostsFile=/dev/null)
 
           # Скрипт кладём на сервер из этого коммита, а не запускаем тот, что
           # уже лежит в /var/www/sniffer: иначе правка самого deploy.sh
@@ -341,10 +330,11 @@ jobs:
           KEY="$RUNNER_TEMP/sniffer_deploy_key"
           [ -f "$KEY" ] || { echo "ключа нет — соединение не поднималось"; exit 0; }
           ssh -i "$KEY" -p "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=15 \
-              -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" \
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/sniffer_known_hosts" \
+              -o GlobalKnownHostsFile=/dev/null "$SSH_USER@$SSH_HOST" \
               "cd '$DEPLOY_PATH' && docker compose ps && echo && df -h . && echo && free -m && echo && (bash infra/deploy.sh --summary || echo 'сводка логов недоступна: на сервере старая версия deploy.sh')" \
               </dev/null || echo "не смог снять состояние с сервера"
 
       - name: Убрать ключ
         if: always()
-        run: rm -f "$RUNNER_TEMP/sniffer_deploy_key"
+        run: rm -f "$RUNNER_TEMP/sniffer_deploy_key" "$RUNNER_TEMP/sniffer_known_hosts"
